@@ -15,6 +15,7 @@ you untick it in the sidebar.
 
 import io
 import json
+import re
 import time
 from pathlib import Path
 import datetime as dt
@@ -238,28 +239,43 @@ def place_buy(dhan, sec_id, qty, dry_run):
 
 
 # ----------------------------- SAVED SCANS -----------------------------
-SCANS_FILE = Path(__file__).parent / "scans.json"
+# The file below is the single source of truth. Edit it on GitHub and the
+# dashboard shows the new scans automatically (it is re-read on every run).
+SCAN_FILE_NAMES = {"scans.json", "scan.json", "scans.jason", "scan.jason"}
+
+
+def find_scans_file():
+    folder = Path(__file__).parent
+    for f in sorted(folder.iterdir()):
+        if f.is_file() and f.name.lower() in SCAN_FILE_NAMES:
+            return f
+    return None
 
 
 def parse_scans(name, raw: bytes) -> dict:
-    """Accepts .json ({"name": "clause"} or [{"name":..,"clause":..}]) or .csv (name,clause)."""
+    """.json ({"name": "clause"} or [{"name":..,"clause":..}]) or .csv (name,clause)."""
     if name.lower().endswith(".csv"):
         df = pd.read_csv(io.BytesIO(raw))
         df.columns = [c.strip().lower() for c in df.columns]
         return {str(r["name"]).strip(): str(r["clause"]).strip() for _, r in df.iterrows()}
-    data = json.loads(raw.decode("utf-8"))
+    text = raw.decode("utf-8-sig")
+    text = re.sub(r",\s*([}\]])", r"\1", text)          # forgive trailing commas
+    data = json.loads(text, strict=False)                 # forgive line breaks inside clauses
     if isinstance(data, dict):
         return {str(k).strip(): str(v).strip() for k, v in data.items()}
     return {str(d["name"]).strip(): str(d["clause"]).strip() for d in data}
 
 
-def load_default_scans() -> dict:
-    if SCANS_FILE.exists():
-        try:
-            return parse_scans(SCANS_FILE.name, SCANS_FILE.read_bytes())
-        except Exception:
-            return {}
-    return {}
+def load_file_scans():
+    """Returns (scans dict, error text, file name)."""
+    f = find_scans_file()
+    if f is None:
+        return {}, "No scans.json found in the same folder as the app.", None
+    try:
+        return parse_scans(f.name, f.read_bytes()), "", f.name
+    except Exception as e:
+        return {}, f"Could not read {f.name}: {e}", f.name
+
 
 # ----------------------------- UI -----------------------------
 st.set_page_config(page_title="Chartink + Dhan Scanner", layout="wide")
@@ -270,10 +286,14 @@ ss.setdefault("chartink_time", None)
 ss.setdefault("checks", None)
 ss.setdefault("checks_time", None)
 ss.setdefault("orders", [])
-ss.setdefault("scans", load_default_scans())
+ss.setdefault("extra_scans", {})
 ss.setdefault("active_name", None)
 ss.setdefault("active_clause", None)
 ss.setdefault("uploaded_sig", None)
+
+# Re-read the scans file on every run, then add anything uploaded/typed this session
+file_scans, scans_err, scans_file = load_file_scans()
+ss.scans = {**file_scans, **ss.extra_scans}
 
 # ---- Sidebar: Dhan connection + trade settings
 with st.sidebar:
@@ -297,31 +317,38 @@ with st.sidebar:
     st.caption("Credentials stay in memory for this browser session only.")
 
     st.header("📚 My Chartink scans")
-    up = st.file_uploader("Upload scans (.json or .csv)", type=["json", "csv"])
-    if up is not None:
-        sig = (up.name, up.size)
-        if ss.uploaded_sig != sig:
-            try:
-                ss.scans.update(parse_scans(up.name, up.getvalue()))
-                ss.uploaded_sig = sig
-                st.success(f"Loaded {len(ss.scans)} scans")
-            except Exception as e:
-                st.error(f"Could not read file: {e}")
-    with st.expander("➕ Add / edit a scan"):
+    if scans_err:
+        st.error(scans_err)
+    else:
+        st.success(f"{len(file_scans)} scan(s) loaded from {scans_file}")
+    if st.button("🔄 Reload scans file"):
+        st.rerun()
+    st.caption("To add or change scans: edit scans.json in GitHub. They appear here automatically.")
+
+    with st.expander("Temporary scans (this session only)"):
+        up = st.file_uploader("Upload scans (.json or .csv)", type=["json", "csv"])
+        if up is not None:
+            sig = (up.name, up.size)
+            if ss.uploaded_sig != sig:
+                try:
+                    ss.extra_scans.update(parse_scans(up.name, up.getvalue()))
+                    ss.uploaded_sig = sig
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"Could not read file: {e}")
         new_name = st.text_input("Scan name")
         new_clause = st.text_area("Scan clause", height=100, key="new_clause")
-        if st.button("Save scan") and new_name.strip() and new_clause.strip():
-            ss.scans[new_name.strip()] = new_clause.strip()
+        if st.button("Add for this session") and new_name.strip() and new_clause.strip():
+            ss.extra_scans[new_name.strip()] = new_clause.strip()
             st.rerun()
-        if ss.scans:
-            del_name = st.selectbox("Delete a scan", ["-"] + list(ss.scans))
-            if del_name != "-" and st.button("Delete"):
-                ss.scans.pop(del_name, None)
+        if ss.extra_scans:
+            del_name = st.selectbox("Remove a temporary scan", ["-"] + list(ss.extra_scans))
+            if del_name != "-" and st.button("Remove"):
+                ss.extra_scans.pop(del_name, None)
                 st.rerun()
     if ss.scans:
-        st.download_button("⬇️ Download scans.json", json.dumps(ss.scans, indent=2),
+        st.download_button("⬇️ Download all as scans.json", json.dumps(ss.scans, indent=2),
                            file_name="scans.json", mime="application/json")
-        st.caption("Put this scans.json in your GitHub repo next to the app to load it automatically.")
 
     st.header("📊 Candle data source")
     src_label = st.radio("Where to get 2H candles",
@@ -353,7 +380,7 @@ def do_scan(clause_text, name):
 tab_saved, tab_custom = st.tabs(["📚 My scans", "✍️ Custom clause"])
 with tab_saved:
     if not ss.scans:
-        st.info("No saved scans yet. Upload a scans.json / scans.csv or add one from the sidebar.")
+        st.info("No scans found. Add them to scans.json in your GitHub repo (see the sidebar for details).")
     else:
         st.caption("Click a scan name to fetch its stocks.")
         names = list(ss.scans)
