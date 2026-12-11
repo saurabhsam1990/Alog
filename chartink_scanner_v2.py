@@ -14,7 +14,9 @@ you untick it in the sidebar.
 """
 
 import io
+import json
 import time
+from pathlib import Path
 import datetime as dt
 
 import numpy as np
@@ -234,6 +236,31 @@ def place_buy(dhan, sec_id, qty, dry_run):
     return ok, str(r)[:300]
 
 
+
+# ----------------------------- SAVED SCANS -----------------------------
+SCANS_FILE = Path(__file__).parent / "scans.json"
+
+
+def parse_scans(name, raw: bytes) -> dict:
+    """Accepts .json ({"name": "clause"} or [{"name":..,"clause":..}]) or .csv (name,clause)."""
+    if name.lower().endswith(".csv"):
+        df = pd.read_csv(io.BytesIO(raw))
+        df.columns = [c.strip().lower() for c in df.columns]
+        return {str(r["name"]).strip(): str(r["clause"]).strip() for _, r in df.iterrows()}
+    data = json.loads(raw.decode("utf-8"))
+    if isinstance(data, dict):
+        return {str(k).strip(): str(v).strip() for k, v in data.items()}
+    return {str(d["name"]).strip(): str(d["clause"]).strip() for d in data}
+
+
+def load_default_scans() -> dict:
+    if SCANS_FILE.exists():
+        try:
+            return parse_scans(SCANS_FILE.name, SCANS_FILE.read_bytes())
+        except Exception:
+            return {}
+    return {}
+
 # ----------------------------- UI -----------------------------
 st.set_page_config(page_title="Chartink + Dhan Scanner", layout="wide")
 ss = st.session_state
@@ -243,6 +270,10 @@ ss.setdefault("chartink_time", None)
 ss.setdefault("checks", None)
 ss.setdefault("checks_time", None)
 ss.setdefault("orders", [])
+ss.setdefault("scans", load_default_scans())
+ss.setdefault("active_name", None)
+ss.setdefault("active_clause", None)
+ss.setdefault("uploaded_sig", None)
 
 # ---- Sidebar: Dhan connection + trade settings
 with st.sidebar:
@@ -265,6 +296,33 @@ with st.sidebar:
             st.rerun()
     st.caption("Credentials stay in memory for this browser session only.")
 
+    st.header("📚 My Chartink scans")
+    up = st.file_uploader("Upload scans (.json or .csv)", type=["json", "csv"])
+    if up is not None:
+        sig = (up.name, up.size)
+        if ss.uploaded_sig != sig:
+            try:
+                ss.scans.update(parse_scans(up.name, up.getvalue()))
+                ss.uploaded_sig = sig
+                st.success(f"Loaded {len(ss.scans)} scans")
+            except Exception as e:
+                st.error(f"Could not read file: {e}")
+    with st.expander("➕ Add / edit a scan"):
+        new_name = st.text_input("Scan name")
+        new_clause = st.text_area("Scan clause", height=100, key="new_clause")
+        if st.button("Save scan") and new_name.strip() and new_clause.strip():
+            ss.scans[new_name.strip()] = new_clause.strip()
+            st.rerun()
+        if ss.scans:
+            del_name = st.selectbox("Delete a scan", ["-"] + list(ss.scans))
+            if del_name != "-" and st.button("Delete"):
+                ss.scans.pop(del_name, None)
+                st.rerun()
+    if ss.scans:
+        st.download_button("⬇️ Download scans.json", json.dumps(ss.scans, indent=2),
+                           file_name="scans.json", mime="application/json")
+        st.caption("Put this scans.json in your GitHub repo next to the app to load it automatically.")
+
     st.header("📊 Candle data source")
     src_label = st.radio("Where to get 2H candles",
                          ["Yahoo Finance (free)", "Dhan Data API (paid plan)"], index=0)
@@ -280,29 +338,46 @@ st.title("📈 Chartink Scanner + Dhan Buy Panel")
 
 # ---- Section 1: Chartink scan
 st.subheader("1️⃣ Chartink scan")
-clause = st.text_area("Scan clause", value=DEFAULT_CLAUSE, height=140)
-
-c1, c2, c3 = st.columns([1, 1, 2])
-live_scan = c1.button("🔴 Live Scan", type="primary")
-auto = c2.checkbox("Auto-refresh")
-interval = c3.slider("Refresh every (seconds)", 30, 600, 60, step=30, disabled=not auto)
 
 
-def do_scan():
+def do_scan(clause_text, name):
     try:
-        with st.spinner("Scanning Chartink..."):
-            ss.chartink_df = run_chartink_scan(clause.strip())
+        with st.spinner(f"Scanning: {name} ..."):
+            ss.chartink_df = run_chartink_scan(clause_text.strip())
             ss.chartink_time = dt.datetime.now()
+            ss.active_name, ss.active_clause = name, clause_text
     except Exception as e:
         st.error(f"Scan failed: {e}")
 
 
-if live_scan:
-    do_scan()
+tab_saved, tab_custom = st.tabs(["📚 My scans", "✍️ Custom clause"])
+with tab_saved:
+    if not ss.scans:
+        st.info("No saved scans yet. Upload a scans.json / scans.csv or add one from the sidebar.")
+    else:
+        st.caption("Click a scan name to fetch its stocks.")
+        names = list(ss.scans)
+        per_row = 4
+        for i in range(0, len(names), per_row):
+            cols = st.columns(per_row)
+            for col, nm in zip(cols, names[i:i + per_row]):
+                if col.button(nm, key=f"scan_{nm}", use_container_width=True,
+                              type="primary" if nm == ss.active_name else "secondary"):
+                    ss.checks = None            # old buy-check no longer matches the list
+                    do_scan(ss.scans[nm], nm)
+with tab_custom:
+    custom = st.text_area("Scan clause", value=DEFAULT_CLAUSE, height=140)
+    if st.button("🔴 Live Scan", type="primary"):
+        ss.checks = None
+        do_scan(custom, "Custom clause")
+
+c2, c3 = st.columns([1, 2])
+auto = c2.checkbox("Auto-refresh active scan")
+interval = c3.slider("Refresh every (seconds)", 30, 600, 60, step=30, disabled=not auto)
 
 if ss.chartink_df is not None:
     df1 = ss.chartink_df
-    st.caption(f"Last scan: {ss.chartink_time:%d-%b-%Y %H:%M:%S}  |  Matches: {len(df1)}")
+    st.caption(f"Scan: **{ss.active_name}**  |  Last scan: {ss.chartink_time:%d-%b-%Y %H:%M:%S}  |  Matches: {len(df1)}")
     if df1.empty:
         st.info("No stocks matched right now.")
     else:
@@ -388,7 +463,7 @@ if ss.orders:
 st.caption("For information only, not investment advice. Verify each stock on the chart before trading.")
 
 # Auto-refresh of the Chartink scan (kept at the end so the page renders first)
-if auto:
+if auto and ss.active_clause:
     time.sleep(interval)
-    do_scan()
+    do_scan(ss.active_clause, ss.active_name)
     st.rerun()

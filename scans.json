@@ -1,0 +1,5 @@
+{
+  "Example - Above SMA20 + Volume": "( {cash} ( latest close > latest sma( close,20 ) and latest volume > 100000 ) )",
+  "My Scan 1 (replace this text with your clause)": "PASTE YOUR FIRST CHARTINK SCAN CLAUSE HERE",
+  "My Scan 2 (replace this text with your clause)": "PASTE YOUR SECOND CHARTINK SCAN CLAUSE HERE"
+}
