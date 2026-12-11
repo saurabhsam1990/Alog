@@ -1,4 +1,4 @@
 {
-  "Scan1": "PASTE YOUR FIRST CHARTINK CLAUSE HERE",
+  "Scan1": "( {cash} ( ( {57960} ( ( {33619} not (  [0] 2 hour close >  0 ) ) and ( {57960} (  [0] 2 hour rsi ( 14 ) <=  20 or  [-1] 2 hour rsi ( 14 ) <=  20 or  [-2] 2 hour rsi ( 14 ) <=  20 or  [-3] 2 hour rsi ( 14 ) <=  20 or  [-4] 2 hour rsi ( 14 ) <=  20 or  [-5] 2 hour rsi ( 14 ) <=  20 or  [-6] 2 hour rsi ( 14 ) <=  20 or  [-7] 2 hour rsi ( 14 ) <=  20 or  [-8] 2 hour rsi ( 14 ) <=  20 or  [-9] 2 hour rsi ( 14 ) <=  20 or  [-10] 2 hour rsi ( 14 ) <=  20 ) ) and ( {57960} (  [0] 2 hour ha-close >=  [0] 2 hour supertrend ( 10 , 3 ) or  [0] 2 hour ha-close >  [0] 2 hour supertrend ( 10 , 3 ) *  0.95 ) ) ) ) ) ) ",
   "Scan2": "PASTE YOUR SECOND CHARTINK CLAUSE HERE"
 }
