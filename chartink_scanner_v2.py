@@ -377,9 +377,50 @@ st.title("📈 Chartink Scanner + Dhan Buy Panel")
 
 # ---- Section 1: Chartink scan
 st.subheader("1️⃣ Chartink scan")
+status_ph = st.empty()          # progress messages appear here
+
+
+def run_checks():
+    """Check the buy conditions for every stock in the current scan list."""
+    if ss.dhan is None or ss.chartink_df is None or ss.chartink_df.empty:
+        ss.checks = None
+        return
+    ids = load_security_ids()
+    syms = ss.chartink_df["nsecode"].astype(str).tolist()
+    rows, bar = [], status_ph.progress(0.0, text="Checking buy conditions...")
+    for i, sym in enumerate(syms, 1):
+        row = {"Stock": sym, "Price": None, "RSI": None, "HA green": None,
+               "Above EMA7": None, "Supertrend up": None, "RSI (close)": None,
+               "RSI (HA)": None, "Last candle": None, "Signal": "NO DATA", "Note": ""}
+        try:
+            if sym in ids:
+                d2, why = fetch_2h(ss.dhan, ids[sym], sym, source, include_live, merge_last)
+                if d2 is None:
+                    row["Note"] = why
+                else:
+                    x = analyse(d2, rsi_on_ha)
+                    row.update({"Price": round(x["price"], 2), "RSI": round(x["rsi"], 1),
+                                "HA green": x["ha_green"], "Above EMA7": x["above_ema"],
+                                "Supertrend up": x["st_up"],
+                                "RSI (close)": round(x["rsi_close"], 2),
+                                "RSI (HA)": round(x["rsi_ha"], 2),
+                                "Last candle": f"{x['last_bar']:%d-%b %H:%M}",
+                                "Signal": "BUY" if should_buy(x) else "WAIT"})
+                time.sleep(SCAN_PAUSE)
+            else:
+                row["Signal"] = "NOT ON DHAN"
+        except Exception as e:
+            row["Signal"] = "ERR"
+            row["Note"] = str(e)[:150]
+        rows.append(row)
+        bar.progress(i / len(syms), text=f"Checking {sym} ({i}/{len(syms)})")
+    status_ph.empty()
+    ss.checks = pd.DataFrame(rows)
+    ss.checks_time = dt.datetime.now()
 
 
 def do_scan(clause_text, name):
+    """Scan Chartink AND re-check the buy conditions (both sections in one go)."""
     try:
         with st.spinner(f"Scanning: {name} ..."):
             ss.chartink_df = run_chartink_scan(clause_text.strip())
@@ -387,6 +428,9 @@ def do_scan(clause_text, name):
             ss.active_name, ss.active_clause = name, clause_text
     except Exception as e:
         st.error(f"Scan failed: {e}")
+        return
+    ss.checks = None
+    run_checks()
 
 
 tab_saved, tab_custom = st.tabs(["📚 My scans", "✍️ Custom clause"])
@@ -394,7 +438,7 @@ with tab_saved:
     if not ss.scans:
         st.info("No scans found. Add them to scans.json in your GitHub repo (see the sidebar for details).")
     else:
-        st.caption("Click a scan name to fetch its stocks.")
+        st.caption("Click a scan name to fetch its stocks and check the buy conditions.")
         names = list(ss.scans)
         per_row = 4
         for i in range(0, len(names), per_row):
@@ -402,17 +446,17 @@ with tab_saved:
             for col, nm in zip(cols, names[i:i + per_row]):
                 if col.button(nm, key=f"scan_{nm}", use_container_width=True,
                               type="primary" if nm == ss.active_name else "secondary"):
-                    ss.checks = None            # old buy-check no longer matches the list
                     do_scan(ss.scans[nm], nm)
 with tab_custom:
     custom = st.text_area("Scan clause", value=DEFAULT_CLAUSE, height=140)
     if st.button("🔴 Live Scan", type="primary"):
-        ss.checks = None
         do_scan(custom, "Custom clause")
 
-c2, c3 = st.columns([1, 2])
-auto = c2.checkbox("Auto-refresh active scan")
-interval = c3.slider("Refresh every (seconds)", 30, 600, 60, step=30, disabled=not auto)
+r1, r2, r3 = st.columns([1.2, 1.2, 2])
+if r1.button("🔄 Refresh both sections", disabled=not ss.active_clause):
+    do_scan(ss.active_clause, ss.active_name)
+auto = r2.checkbox("Auto-refresh both")
+interval = r3.slider("Refresh every (seconds)", 30, 600, 60, step=30, disabled=not auto)
 
 if ss.chartink_df is not None:
     df1 = ss.chartink_df
@@ -430,43 +474,12 @@ st.caption("Rule: 2H Heikin Ashi candle green  •  HA close above EMA 7  •  "
 
 have_stocks = ss.chartink_df is not None and not ss.chartink_df.empty
 if ss.dhan is None:
-    st.info("Connect Dhan from the sidebar to check buy conditions.")
+    st.info("Connect Dhan from the sidebar. Buy conditions are then checked automatically after every scan.")
 elif not have_stocks:
-    st.info("Run the Chartink scan first - there are no stocks to check yet.")
+    st.info("No stocks to check yet. Click a scan first.")
 else:
-    if st.button("✅ Check buy conditions for scanned stocks"):
-        ids = load_security_ids()
-        syms = ss.chartink_df["nsecode"].astype(str).tolist()
-        rows, bar = [], st.progress(0.0, text="Checking...")
-        for i, sym in enumerate(syms, 1):
-            row = {"Stock": sym, "Price": None, "RSI": None, "HA green": None,
-                   "Above EMA7": None, "Supertrend up": None, "RSI (close)": None,
-                   "RSI (HA)": None, "Last candle": None, "Signal": "NO DATA", "Note": ""}
-            try:
-                if sym in ids:
-                    d2, why = fetch_2h(ss.dhan, ids[sym], sym, source, include_live, merge_last)
-                    if d2 is None:
-                        row["Note"] = why
-                    else:
-                        x = analyse(d2, rsi_on_ha)
-                        row.update({"Price": round(x["price"], 2), "RSI": round(x["rsi"], 1),
-                                    "HA green": x["ha_green"], "Above EMA7": x["above_ema"],
-                                    "Supertrend up": x["st_up"],
-                                    "RSI (close)": round(x["rsi_close"], 2),
-                                    "RSI (HA)": round(x["rsi_ha"], 2),
-                                    "Last candle": f"{x['last_bar']:%d-%b %H:%M}",
-                                    "Signal": "BUY" if should_buy(x) else "WAIT"})
-                    time.sleep(SCAN_PAUSE)
-                else:
-                    row["Signal"] = "NOT ON DHAN"
-            except Exception as e:
-                row["Signal"] = "ERR"
-                row["Note"] = str(e)[:150]
-            rows.append(row)
-            bar.progress(i / len(syms), text=f"Checking {sym} ({i}/{len(syms)})")
-        bar.empty()
-        ss.checks = pd.DataFrame(rows)
-        ss.checks_time = dt.datetime.now()
+    if ss.checks is None:          # e.g. Dhan was connected after the scan
+        run_checks()
 
     if ss.checks is not None:
         chk = ss.checks
