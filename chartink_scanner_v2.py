@@ -37,7 +37,7 @@ RSI_LEN, RSI_HIGH = 14, 80
 EMA_LEN = 7
 ST_ATR, ST_MULT = 10, 3
 SUPERTREND_ON_HA = True
-RSI_ON_HA = False
+RSI_ON_HA = True
 LOOKBACK_DAYS = 60
 MERGE_LAST_BAR = True      # 2H bars: 9:15-11:15, 11:15-13:15, 13:15-15:30
 SCAN_PAUSE = 0.25          # pause between Dhan data calls (rate limit)
@@ -111,20 +111,21 @@ def _dhan_candles(dhan, sec_id):
     return res
 
 
-def _to_2h(df):
+def _to_2h(df, include_live=False, merge_last=True):
     """60-min candles (IST, tz-naive index) -> (completed 2H candles, reason)."""
     df = df[["open", "high", "low", "close", "volume"]].dropna().copy()
     mins = df.index.hour * 60 + df.index.minute
     bucket = np.where(mins < 11 * 60 + 15, 0, np.where(mins < 13 * 60 + 15, 1, 2))
-    if not MERGE_LAST_BAR:
+    if not merge_last:
         bucket = np.where(mins >= 15 * 60 + 15, 3, bucket)
     df["day"], df["b"], df["ts"] = df.index.date, bucket, df.index
     g = df.groupby(["day", "b"]).agg(open=("open", "first"), high=("high", "max"),
                                      low=("low", "min"), close=("close", "last"),
                                      volume=("volume", "sum"), ts=("ts", "first")).reset_index()
-    ends = {0: (11, 15), 1: (13, 15), 2: (15, 30) if MERGE_LAST_BAR else (15, 15), 3: (15, 30)}
+    ends = {0: (11, 15), 1: (13, 15), 2: (15, 30) if merge_last else (15, 15), 3: (15, 30)}
     g["end"] = [dt.datetime.combine(r.day, dt.time(*ends[r.b])) for r in g.itertuples()]
-    g = g[g["end"] <= dt.datetime.now()]        # drop the bar still forming
+    if not include_live:
+        g = g[g["end"] <= dt.datetime.now()]    # drop the bar still forming
     g.index = pd.to_datetime(g["ts"])
     g = g[["open", "high", "low", "close", "volume"]]
     if len(g) < 30:
@@ -161,12 +162,12 @@ def _dhan_60m(dhan, sec_id):
     return df, ""
 
 
-def fetch_2h(dhan, sec_id, symbol, source="yahoo"):
+def fetch_2h(dhan, sec_id, symbol, source="yahoo", include_live=False, merge_last=True):
     """Returns (2H candles or None, reason if None). source: 'yahoo' (free) or 'dhan' (needs Data API plan)."""
     df, why = _yahoo_60m(symbol) if source == "yahoo" else _dhan_60m(dhan, sec_id)
     if df is None:
         return None, why
-    return _to_2h(df)
+    return _to_2h(df, include_live, merge_last)
 
 
 # ----------------------------- INDICATORS -----------------------------
@@ -208,17 +209,19 @@ def supertrend(df, n, mult):
     return pd.Series(st_, index=df.index), pd.Series(up, index=df.index)
 
 
-def analyse(df):
+def analyse(df, rsi_on_ha=RSI_ON_HA):
     ha = heikin_ashi(df)
     st_src = ha if SUPERTREND_ON_HA else df
     _, st_up = supertrend(st_src, ST_ATR, ST_MULT)
-    r = rsi(ha["close"] if RSI_ON_HA else df["close"], RSI_LEN)
+    r_close, r_ha = rsi(df["close"], RSI_LEN), rsi(ha["close"], RSI_LEN)
+    r = r_ha if rsi_on_ha else r_close
     ema = ha["close"].ewm(span=EMA_LEN, adjust=False).mean()
     return dict(price=float(df.close.iloc[-1]),
                 ha_green=bool(ha.close.iloc[-1] > ha.open.iloc[-1]),
                 above_ema=bool(ha.close.iloc[-1] > ema.iloc[-1]),
                 st_up=bool(st_up.iloc[-1]),
-                rsi=float(r.iloc[-1]))
+                rsi=float(r.iloc[-1]), rsi_close=float(r_close.iloc[-1]),
+                rsi_ha=float(r_ha.iloc[-1]), last_bar=df.index[-1])
 
 
 def should_buy(x):
@@ -354,6 +357,15 @@ with st.sidebar:
     src_label = st.radio("Where to get 2H candles",
                          ["Yahoo Finance (free)", "Dhan Data API (paid plan)"], index=0)
     source = "yahoo" if src_label.startswith("Yahoo") else "dhan"
+    rsi_src = st.radio("RSI is calculated on", ["Normal close", "Heikin Ashi close"], index=1,
+                       help="TradingView uses the chart's own candles: pick 'Heikin Ashi close' "
+                            "if your TradingView chart is set to Heikin Ashi.")
+    rsi_on_ha = rsi_src.startswith("Heikin")
+    include_live = st.checkbox("Include the running (live) 2H candle", value=False,
+                               help="TradingView always includes the candle still forming. "
+                                    "Tick this to match it. Leave unticked to use completed candles only.")
+    merge_last = st.checkbox("Merge 3:15-3:30 into the 3rd candle", value=True,
+                             help="Untick if your TradingView chart shows a separate short 3:15 candle.")
 
     st.header("⚙️ Trade settings")
     capital = st.number_input("Capital per trade (₹)", min_value=500, value=10000, step=500)
@@ -428,17 +440,21 @@ else:
         rows, bar = [], st.progress(0.0, text="Checking...")
         for i, sym in enumerate(syms, 1):
             row = {"Stock": sym, "Price": None, "RSI": None, "HA green": None,
-                   "Above EMA7": None, "Supertrend up": None, "Signal": "NO DATA", "Note": ""}
+                   "Above EMA7": None, "Supertrend up": None, "RSI (close)": None,
+                   "RSI (HA)": None, "Last candle": None, "Signal": "NO DATA", "Note": ""}
             try:
                 if sym in ids:
-                    d2, why = fetch_2h(ss.dhan, ids[sym], sym, source)
+                    d2, why = fetch_2h(ss.dhan, ids[sym], sym, source, include_live, merge_last)
                     if d2 is None:
                         row["Note"] = why
                     else:
-                        x = analyse(d2)
+                        x = analyse(d2, rsi_on_ha)
                         row.update({"Price": round(x["price"], 2), "RSI": round(x["rsi"], 1),
                                     "HA green": x["ha_green"], "Above EMA7": x["above_ema"],
                                     "Supertrend up": x["st_up"],
+                                    "RSI (close)": round(x["rsi_close"], 2),
+                                    "RSI (HA)": round(x["rsi_ha"], 2),
+                                    "Last candle": f"{x['last_bar']:%d-%b %H:%M}",
                                     "Signal": "BUY" if should_buy(x) else "WAIT"})
                     time.sleep(SCAN_PAUSE)
                 else:
