@@ -284,55 +284,23 @@ def show_table(df, strategy):
                  column_config={"Note": st.column_config.TextColumn("Note", width="large")})
 
 
-# ============================ WATCHLIST (unique stocks) ============================
-WATCH_FILE = FOLDER / "watchlist.json"
+# ============================ TRACKED STOCKS (one running list) ============================
+TRACK_FILE = FOLDER / "tracked.json"
 
 
-def load_watchlist():
+def load_tracked():
     try:
-        data = json.loads(WATCH_FILE.read_text(encoding="utf-8"))
+        data = json.loads(TRACK_FILE.read_text(encoding="utf-8"))
         return data if isinstance(data, dict) else {}
     except Exception:
         return {}
 
 
-def save_watchlist():
+def save_tracked():
     try:
-        WATCH_FILE.write_text(json.dumps(ss.watchlist, indent=2), encoding="utf-8")
+        TRACK_FILE.write_text(json.dumps(ss.tracked, indent=1), encoding="utf-8")
     except Exception:
         pass                                    # read-only folder: the list still works for this session
-
-
-def update_watchlist(chk_df, strategy_name):
-    """Adds every stock that passes the strategy. A symbol is only ever stored once."""
-    stamp = f"{now_ist():%d-%b %H:%M}"
-    for _, r in chk_df[chk_df["Signal"] == "BUY"].iterrows():
-        sym, old = r["Stock"], ss.watchlist.get(r["Stock"])
-        if old is None:
-            ss.watchlist[sym] = {"first_seen": stamp, "last_seen": stamp,
-                                 "price": r["Price"], "strategy": strategy_name}
-        else:
-            old.update(last_seen=stamp, price=r["Price"])
-    save_watchlist()
-
-
-# ============================ SCAN HISTORY (every Chartink stock, per day) ============================
-HIST_FILE = FOLDER / "history.json"
-
-
-def load_history():
-    try:
-        data = json.loads(HIST_FILE.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
-
-
-def save_history():
-    try:
-        HIST_FILE.write_text(json.dumps(ss.history), encoding="utf-8")
-    except Exception:
-        pass                                    # read-only folder: history still works for this session
 
 
 def _f(x):
@@ -342,82 +310,36 @@ def _f(x):
         return None
 
 
-def record_scan(scan_name, df):
-    """Stores every stock Chartink returned, once per day per scan (repeat refreshes only update it)."""
+def add_to_tracked(scan_name, df):
+    """Adds every Chartink stock that is not tracked yet. Existing stocks are never duplicated.
+    Returns how many NEW stocks were added."""
     if df is None or df.empty or "nsecode" not in df.columns:
-        return
-    n = now_ist()
-    t = f"{n:%H:%M:%S}"
-    day = ss.history.setdefault(f"{n:%Y-%m-%d}", {}).setdefault(scan_name, {})
+        return 0
+    stamp = f"{now_ist():%Y-%m-%d %H:%M}"
+    new = 0
     for _, r in df.iterrows():
         sym = str(r["nsecode"]).strip()
         if not sym:
             continue
-        price, chg, vol = _f(r.get("close")), _f(r.get("per_chg")), _f(r.get("volume"))
-        e = day.get(sym)
+        e = ss.tracked.get(sym)
         if e is None:
-            day[sym] = {"name": str(r.get("name", "")), "first_seen": t, "last_seen": t, "times": 1,
-                        "first_price": price, "last_price": price, "last_chg": chg, "volume": vol,
-                        "passed_by": []}
+            ss.tracked[sym] = {"name": str(r.get("name", "")), "added": stamp, "scans": [scan_name],
+                               "price_added": _f(r.get("close")), "last_in_scan": stamp}
+            new += 1
         else:
-            e.update(last_seen=t, last_price=price, last_chg=chg, volume=vol)
-            e["times"] = e.get("times", 0) + 1
-    save_history()
+            e["last_in_scan"] = stamp
+            if scan_name not in e.setdefault("scans", []):
+                e["scans"].append(scan_name)
+    save_tracked()
+    return new
 
 
-def mark_passed(scan_name, symbols, strategy_name):
-    """Remembers which of today's stocks also passed a strategy (at any refresh)."""
-    day = ss.history.get(f"{now_ist():%Y-%m-%d}", {}).get(scan_name, {})
-    changed = False
-    for sym in symbols:
-        e = day.get(sym)
-        if e is not None and strategy_name not in e.setdefault("passed_by", []):
-            e["passed_by"].append(strategy_name)
-            changed = True
-    if changed:
-        save_history()
-
-
-def merge_history(incoming):
-    """Restore/merge a backup into the current history (existing entries are kept, counts take the larger)."""
-    for d, scans in incoming.items():
-        for sc, syms in scans.items():
-            cur_day = ss.history.setdefault(d, {}).setdefault(sc, {})
-            for sym, e in syms.items():
-                cur = cur_day.get(sym)
-                if cur is None:
-                    cur_day[sym] = e
-                else:
-                    cur["first_seen"] = min(cur["first_seen"], e.get("first_seen", cur["first_seen"]))
-                    cur["last_seen"] = max(cur["last_seen"], e.get("last_seen", cur["last_seen"]))
-                    cur["times"] = max(cur.get("times", 0), e.get("times", 0))
-                    cur["passed_by"] = sorted(set(cur.get("passed_by", [])) | set(e.get("passed_by", [])))
-    save_history()
-
-
-def history_rows(day_dict, scan_sel):
-    """Unique stocks for one date (one scan, or all scans combined)."""
-    scans = day_dict if scan_sel.startswith("All") else {scan_sel: day_dict.get(scan_sel, {})}
-    merged = {}
-    for sc, syms in scans.items():
-        for sym, e in syms.items():
-            m = merged.get(sym)
-            if m is None:
-                merged[sym] = {**e, "scans": [sc], "passed_by": list(e.get("passed_by", []))}
-                continue
-            m["first_seen"] = min(m["first_seen"], e["first_seen"])
-            if e["last_seen"] > m["last_seen"]:
-                m.update(last_seen=e["last_seen"], last_price=e["last_price"],
-                         last_chg=e.get("last_chg"), volume=e.get("volume"))
-            m["times"] += e.get("times", 0)
-            m["scans"].append(sc)
-            m["passed_by"] = sorted(set(m["passed_by"]) | set(e.get("passed_by", [])))
-    rows = [{"Symbol": sym, "Name": m.get("name", ""), "Scan(s)": ", ".join(m["scans"]),
-             "First seen": m["first_seen"], "Last seen": m["last_seen"], "Times seen": m["times"],
-             "First price": m.get("first_price"), "Last price": m.get("last_price"),
-             "Change %": m.get("last_chg"), "Volume": m.get("volume"),
-             "Passed strategy": ", ".join(m["passed_by"])} for sym, m in merged.items()]
-    return pd.DataFrame(rows).sort_values(["First seen", "Symbol"]).reset_index(drop=True) if rows else pd.DataFrame()
+def merge_tracked(incoming):
+    """Restore a backup: only stocks that are not tracked yet are added."""
+    for sym, e in incoming.items():
+        if sym not in ss.tracked and isinstance(e, dict):
+            ss.tracked[sym] = e
+    save_tracked()
 
 
 # ============================ PAGE + SESSION ============================
@@ -428,12 +350,10 @@ for key, default in [("dhan", None), ("chartink_df", None), ("chartink_time", No
                      ("orders", []), ("extra_scans", {}), ("active_name", None),
                      ("active_clause", None), ("uploaded_sig", None),
                      ("comm_df", None), ("comm_time", None), ("comm_strategy", None),
-                     ("watchlist", None), ("history", None)]:
+                     ("tracked", None), ("last_added", 0)]:
     ss.setdefault(key, default)
-if ss.watchlist is None:
-    ss.watchlist = load_watchlist()
-if ss.history is None:
-    ss.history = load_history()
+if ss.tracked is None:
+    ss.tracked = load_tracked()
 
 # Files are re-read on every run, so edits on GitHub show up automatically
 file_scans, scans_err, scans_file = load_file_scans()
@@ -522,9 +442,10 @@ with tab_stocks:
     status_ph = st.empty()
 
     def run_stock_checks():
+        """Checks the strategy for EVERY tracked stock (not only today's scan results)."""
         name = ss.get("strat_stock")
         strat = equity_strats.get(name)
-        if strat is None or ss.chartink_df is None or ss.chartink_df.empty:
+        if strat is None or not ss.tracked:
             ss.checks = None
             return
         if eq_source == "dhan" and ss.dhan is None:
@@ -538,16 +459,12 @@ with tab_stocks:
                 st.error(f"Could not load Dhan security list: {e}")
                 return
         items = [{"label": sym, "yahoo": f"{sym}.NS", "dhan_id": ids.get(sym),
-                  "seg": "NSE_EQ", "instr": "EQUITY", "session": "nse"}
-                 for sym in ss.chartink_df["nsecode"].astype(str)]
+                  "seg": "NSE_EQ", "instr": "EQUITY", "session": "nse"} for sym in list(ss.tracked)]
         ss.checks = check_instruments(items, strat, "Stock", eq_source, include_live, merge_last, status_ph)
         ss.checks_time, ss.checks_strategy = now_ist(), name
-        mark_passed(ss.active_name, ss.checks.loc[ss.checks["Signal"] == strat.get("direction", "buy").upper(), "Stock"], name)
-        if strat.get("watchlist") and strat.get("direction", "buy") == "buy":
-            update_watchlist(ss.checks, name)
 
     def do_scan(clause_text, name):
-        """Scan Chartink AND re-check the strategy (both sections in one go)."""
+        """Scan Chartink, add new stocks to the tracked list, then re-check the strategy for all of them."""
         linked = [n for n, s in equity_strats.items() if name in s.get("scans", [])]
         if linked and ss.get("strat_stock") not in linked:
             ss["strat_stock"] = linked[0]
@@ -556,7 +473,7 @@ with tab_stocks:
                 ss.chartink_df = run_chartink_scan(clause_text.strip())
                 ss.chartink_time = now_ist()
                 ss.active_name, ss.active_clause = name, clause_text
-                record_scan(name, ss.chartink_df)
+                ss.last_added = add_to_tracked(name, ss.chartink_df)
         except Exception as e:
             st.error(f"Scan failed: {e}")
             return
@@ -589,24 +506,30 @@ with tab_stocks:
         st.warning("No stock strategies found in strategies.json.")
 
     r1, r2, r3 = st.columns([1.2, 1.2, 2])
-    if r1.button("🔄 Refresh both sections", disabled=not ss.active_clause):
-        do_scan(ss.active_clause, ss.active_name)
+    if r1.button("🔄 Refresh both sections", disabled=not (ss.active_clause or ss.tracked)):
+        if ss.active_clause:
+            do_scan(ss.active_clause, ss.active_name)
+        else:
+            run_stock_checks()
     auto_s = r2.checkbox("Auto-refresh stocks")
     interval_s = r3.slider("Refresh every (seconds)", 30, 600, 60, step=30, disabled=not auto_s, key="int_s")
 
     if ss.chartink_df is not None:
         df1 = ss.chartink_df
-        st.caption(f"Scan: **{ss.active_name}**  |  Last scan: {ss.chartink_time:%d-%b-%Y %H:%M:%S} IST  |  Matches: {len(df1)}")
+        st.caption(f"Scan: **{ss.active_name}**  |  Last scan: {ss.chartink_time:%d-%b-%Y %H:%M:%S} IST  |  "
+                   f"Matches: {len(df1)}  |  New added to tracked list: {ss.last_added}")
         if df1.empty:
             st.info("No stocks matched right now.")
         else:
             st.dataframe(df1, use_container_width=True)
 
     st.divider()
-    st.subheader("2️⃣ Strategy check")
+    st.subheader("2️⃣ Tracked stocks & strategy check")
+    st.caption("Every stock Chartink returns is added here once and stays until you remove it. "
+               "New stocks from later refreshes and later days are added automatically. "
+               "Each refresh re-checks the strategy for all tracked stocks.")
     cur = ss.get("strat_stock")
     strat = equity_strats.get(cur)
-    have_stocks = ss.chartink_df is not None and not ss.chartink_df.empty
     if strat is None:
         st.info("Pick a strategy above.")
     else:
@@ -614,113 +537,99 @@ with tab_stocks:
                    f"{strat.get('candle', 'heikin_ashi')} candles): " + "  •  ".join(rule_labels(strat)))
         if strat.get("description"):
             st.caption(strat["description"])
+    if not ss.tracked:
+        st.info("No tracked stocks yet. Click a scan above and its stocks will be added here.")
+    else:
+        if strat is not None and ss.checks is not None and ss.checks_strategy != cur:
+            run_stock_checks()                          # you switched strategy: re-check
         if eq_source == "dhan" and ss.dhan is None:
             st.info("The Dhan data source is selected: connect Dhan in the sidebar, or switch the stock data source to Yahoo.")
-        elif not have_stocks:
-            st.info("No stocks to check yet. Click a scan first.")
-        else:
-            if ss.checks is None or ss.checks_strategy != cur:
-                run_stock_checks()
-            if ss.checks is not None:
-                chk = ss.checks
-                action = strat.get("direction", "buy").upper()
-                hits = chk[chk["Signal"] == action]
-                st.caption(f"Checked at {ss.checks_time:%H:%M:%S} IST  |  {action} signals: {len(hits)} of {len(chk)}")
-                show_table(chk, strat)
-                if hits.empty:
-                    st.info(f"No stock satisfies all {action} rules right now.")
-                elif action != "BUY":
-                    st.info("SELL signals are shown for information only. Order buttons are available for BUY strategies.")
-                else:
-                    st.markdown("#### 🟢 Stocks ready to buy")
-                    if ss.dhan is None:
-                        st.caption("Connect Dhan in the sidebar to enable the BUY buttons.")
-                    for _, r in hits.iterrows():
-                        sym, price = r["Stock"], r["Price"]
-                        qty = int(capital // price) if price else 0
-                        a, b, c, d = st.columns([2, 2, 3, 1])
-                        a.markdown(f"**{sym}**  \nPrice ₹{price}")
-                        b.markdown(f"Qty: **{qty}**  \nApprox ₹{qty * price:,.0f}")
-                        c.caption(str(r["Details"]))
-                        if d.button("BUY", key=f"buy_{sym}", disabled=qty < 1 or ss.dhan is None):
-                            try:
-                                ok, msg = place_buy(ss.dhan, equity_ids()[sym], qty, dry_run)
-                            except Exception as e:
-                                ok, msg = False, str(e)[:200]
-                            ss.orders.append({"Time": f"{now_ist():%H:%M:%S}", "Stock": sym, "Qty": qty,
-                                              "Mode": "DRY RUN" if dry_run else "LIVE",
-                                              "Result": "OK" if ok else "FAILED", "Response": msg})
-                            (st.success if ok else st.error)(f"{sym}: {msg}")
+        today = f"{now_ist():%Y-%m-%d}"
+        only_today = st.checkbox("Only stocks added today", value=False)
+        action = strat.get("direction", "buy").upper() if strat else "BUY"
 
-    wl_on = any(st_.get("watchlist") for st_ in equity_strats.values())
-    if wl_on or ss.watchlist:
-        st.divider()
-        st.subheader("⭐ Watchlist")
-        st.caption("Every stock that passes a strategy marked \"watchlist\": true is added here once. "
-                   "Repeat signals only update the 'Last signal' time. This is the dashboard's own list; "
-                   "Dhan's API has no watchlist access, so copy the symbols into Dhan from here.")
-        if not ss.watchlist:
-            st.info("Empty so far. Stocks are added when they pass the strategy.")
-        else:
-            now_hits = set(ss.checks.loc[ss.checks["Signal"] == "BUY", "Stock"]) if ss.checks is not None else set()
-            wl_df = pd.DataFrame([{"Symbol": k, "Added": v["first_seen"], "Last signal": v["last_seen"],
-                                   "Price": v["price"], "Strategy": v["strategy"],
-                                   "Signalling now": k in now_hits} for k, v in ss.watchlist.items()])
-            st.dataframe(wl_df, use_container_width=True, hide_index=True)
-            st.caption(f"{len(wl_df)} unique stock(s). Copy for Dhan:")
-            st.code(", ".join(ss.watchlist), language="text")
-            w1, w2, w3 = st.columns([2, 1, 1])
-            gone = w1.multiselect("Remove from watchlist", list(ss.watchlist), key="wl_remove")
-            if w1.button("Remove selected", disabled=not gone):
-                for g_ in gone:
-                    ss.watchlist.pop(g_, None)
-                save_watchlist()
-                st.rerun()
-            w2.download_button("⬇️ Download CSV", wl_df.to_csv(index=False), file_name="watchlist.csv", mime="text/csv")
-            if w3.button("🗑️ Clear watchlist"):
-                ss.watchlist = {}
-                save_watchlist()
-                st.rerun()
+        def meta(sym):
+            m = ss.tracked.get(sym, {})
+            return m.get("name", ""), m.get("added", ""), ", ".join(m.get("scans", []))
 
-    st.divider()
-    st.subheader("📅 Scan history (every Chartink stock, unique per day)")
-    st.caption("Every refresh adds its stocks here whether or not they pass a strategy. "
-               "A stock appears once per day; repeat refreshes only update its last-seen time and count.")
-    if not ss.history:
-        st.info("Nothing recorded yet. Run a scan to start the history.")
-    else:
-        dates = sorted(ss.history, reverse=True)
-        if ss.get("hist_date") not in dates or ss.get("hist_date") == ss.get("hist_prev_latest"):
-            ss["hist_date"] = dates[0]          # follow the newest day unless you picked an older one
-        ss["hist_prev_latest"] = dates[0]
-        hc1, hc2 = st.columns(2)
-        day_sel = hc1.selectbox("Date", dates, key="hist_date")
-        scan_opts = ["All scans (unique)"] + list(ss.history[day_sel])
-        if ss.get("hist_scan") not in scan_opts:
-            ss["hist_scan"] = scan_opts[0]
-        scan_sel = hc2.selectbox("Scan", scan_opts, key="hist_scan")
-        hdf = history_rows(ss.history[day_sel], scan_sel)
-        if hdf.empty:
-            st.info("No stocks recorded for this selection.")
+        if ss.checks is not None:
+            view = ss.checks[ss.checks["Stock"].isin(list(ss.tracked))].copy()
+            view.insert(1, "Name", [meta(x)[0] for x in view["Stock"]])
+            view.insert(2, "Added", [meta(x)[1] for x in view["Stock"]])
+            view.insert(3, "Scan", [meta(x)[2] for x in view["Stock"]])
+            view["_s"] = view["Signal"] != action
+            view = view.sort_values(["_s", "Added"], ascending=[True, False]).drop(columns="_s")
+            if only_today:
+                view = view[view["Added"].str.startswith(today)]
+            hits = view[view["Signal"] == action]
+            unchecked = len(ss.tracked) - len(ss.checks[ss.checks["Stock"].isin(list(ss.tracked))])
+            st.caption(f"{len(ss.tracked)} tracked  |  checked at {ss.checks_time:%H:%M:%S} IST  |  "
+                       f"{action} signals: {len(hits)}" + (f"  |  {unchecked} not checked yet" if unchecked else ""))
+            show_table(view.reset_index(drop=True), strat)
         else:
-            st.caption(f"**{len(hdf)}** unique stock(s) on {day_sel}  |  "
-                       f"{int((hdf['Passed strategy'] != '').sum())} also passed a strategy")
-            st.dataframe(hdf, use_container_width=True, hide_index=True)
-            st.download_button("⬇️ Download this day (CSV)", hdf.to_csv(index=False),
-                               file_name=f"scan_history_{day_sel}.csv", mime="text/csv")
-    with st.expander("💾 Backup / restore history"):
-        st.caption("On Streamlit Cloud the saved file is wiped when the app restarts or redeploys. "
-                   "Download a backup now and then; upload it to restore (it merges, nothing is overwritten).")
-        st.download_button("⬇️ Download history.json", json.dumps(ss.history), file_name="history.json",
-                           mime="application/json", disabled=not ss.history)
-        hup = st.file_uploader("Restore from history.json", type=["json"], key="hist_up")
-        if hup is not None and ss.get("hist_up_sig") != (hup.name, hup.size):
-            try:
-                merge_history(json.loads(hup.getvalue().decode("utf-8")))
-                ss["hist_up_sig"] = (hup.name, hup.size)
-                st.rerun()
-            except Exception as e:
-                st.error(f"Could not read file: {e}")
+            view = pd.DataFrame([{"Stock": k, "Name": meta(k)[0], "Added": meta(k)[1], "Scan": meta(k)[2],
+                                  "Price when added": ss.tracked[k].get("price_added")} for k in ss.tracked])
+            if only_today:
+                view = view[view["Added"].str.startswith(today)]
+            hits = view.iloc[0:0]
+            st.caption(f"{len(ss.tracked)} tracked  |  not checked yet in this session")
+            st.dataframe(view.sort_values("Added", ascending=False), use_container_width=True, hide_index=True)
+            st.info("Click **🔄 Refresh both sections** above to check the strategy for these stocks.")
+
+        # ---- buy panel
+        if ss.checks is not None and strat is not None:
+            if hits.empty:
+                st.info(f"No tracked stock satisfies all {action} rules right now.")
+            elif action != "BUY":
+                st.info("SELL signals are shown for information only. Order buttons are available for BUY strategies.")
+            else:
+                st.markdown("#### 🟢 Stocks ready to buy")
+                if ss.dhan is None:
+                    st.caption("Connect Dhan in the sidebar to enable the BUY buttons.")
+                for _, r in hits.iterrows():
+                    sym, price = r["Stock"], r["Price"]
+                    qty = int(capital // price) if price else 0
+                    a_, b_, c_, d_ = st.columns([2, 2, 3, 1])
+                    a_.markdown(f"**{sym}**  \nPrice ₹{price}")
+                    b_.markdown(f"Qty: **{qty}**  \nApprox ₹{qty * price:,.0f}")
+                    c_.caption(str(r["Details"]))
+                    if d_.button("BUY", key=f"buy_{sym}", disabled=qty < 1 or ss.dhan is None):
+                        try:
+                            ok, msg = place_buy(ss.dhan, equity_ids()[sym], qty, dry_run)
+                        except Exception as e:
+                            ok, msg = False, str(e)[:200]
+                        ss.orders.append({"Time": f"{now_ist():%H:%M:%S}", "Stock": sym, "Qty": qty,
+                                          "Mode": "DRY RUN" if dry_run else "LIVE",
+                                          "Result": "OK" if ok else "FAILED", "Response": msg})
+                        (st.success if ok else st.error)(f"{sym}: {msg}")
+
+        # ---- manual removal
+        st.markdown("##### Remove stocks")
+        x1, x2, x3 = st.columns([3, 1, 1])
+        gone = x1.multiselect("Choose stocks to remove from the tracked list", list(ss.tracked), key="trk_remove")
+        if x2.button("Remove selected", disabled=not gone):
+            for g_ in gone:
+                ss.tracked.pop(g_, None)
+            save_tracked()
+            st.rerun()
+        if x3.button("🗑️ Clear all"):
+            ss.tracked = {}
+            ss.checks = None
+            save_tracked()
+            st.rerun()
+        with st.expander("💾 Backup / restore tracked list"):
+            st.caption("On Streamlit Cloud the saved file is wiped when the app restarts or redeploys. "
+                       "Download a backup now and then; uploading merges it (stocks already tracked are kept).")
+            st.download_button("⬇️ Download tracked.json", json.dumps(ss.tracked, indent=1),
+                               file_name="tracked.json", mime="application/json")
+            tup = st.file_uploader("Restore from tracked.json", type=["json"], key="trk_up")
+            if tup is not None and ss.get("trk_up_sig") != (tup.name, tup.size):
+                try:
+                    merge_tracked(json.loads(tup.getvalue().decode("utf-8")))
+                    ss["trk_up_sig"] = (tup.name, tup.size)
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"Could not read file: {e}")
 
     if ss.orders:
         st.divider()
