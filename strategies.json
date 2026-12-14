@@ -1,19 +1,43 @@
 {
   "Standard Buy (2H Heikin Ashi)": {
-    "description": "Stocks: green HA candle, HA close above EMA 7, Supertrend(10,3) up, RSI(14) below 80",
+    "description": "Stocks: green HA candle, HA close above EMA 7, Supertrend(10,3) green (up), HA close above the Supertrend red line (Color 1), RSI(14) at most 80",
     "market": "equity",
     "direction": "buy",
-    "scans": ["Scan1"],
+    "scans": [
+      "Scan1"
+    ],
     "timeframe": "2h",
     "candle": "heikin_ashi",
     "rules": [
-      { "type": "candle_color", "color": "green" },
-      { "type": "ema", "length": 7, "position": "above" },
-      { "type": "supertrend", "atr": 10, "multiplier": 3, "trend": "up" },
-      { "type": "rsi", "length": 14, "max": 80 }
+      {
+        "type": "candle_color",
+        "color": "green"
+      },
+      {
+        "type": "ema",
+        "length": 7,
+        "position": "above"
+      },
+      {
+        "type": "supertrend",
+        "atr": 10,
+        "multiplier": 3,
+        "trend": "up"
+      },
+      {
+        "type": "st_line",
+        "atr": 10,
+        "multiplier": 3,
+        "line": "red",
+        "position": "above"
+      },
+      {
+        "type": "rsi",
+        "length": 14,
+        "max": 80
+      }
     ]
   },
-
   "MCX Intraday Sell (multi-timeframe)": {
     "description": "Commodities: 30m trend down (EMA 5<15<50), confirmed on 2h, 6h and 15m; MACD sell on two settings; falling angle; ADX and ATR rising",
     "market": "commodity",
@@ -21,15 +45,76 @@
     "timeframe": "30m",
     "candle": "normal",
     "rules": [
-      { "type": "ema_stack", "periods": [5, 15, 50], "order": "down" },
-      { "type": "ema_stack", "timeframe": "2h",  "periods": [5, 15, 50], "order": "down" },
-      { "type": "ema_stack", "timeframe": "6h",  "periods": [5, 15, 50], "order": "down" },
-      { "type": "ema_stack", "timeframe": "15m", "periods": [5, 15, 50], "order": "down" },
-      { "type": "macd", "fast": 12, "slow": 26, "signal": 9,  "state": "bearish" },
-      { "type": "macd", "fast": 24, "slow": 52, "signal": 18, "state": "bearish" },
-      { "type": "slope", "bars": 10, "max_degrees": -15 },
-      { "type": "adx", "length": 14, "min": 20, "rising": true, "di": "down" },
-      { "type": "atr", "length": 14, "rising": true }
+      {
+        "type": "ema_stack",
+        "periods": [
+          5,
+          15,
+          50
+        ],
+        "order": "down"
+      },
+      {
+        "type": "ema_stack",
+        "timeframe": "2h",
+        "periods": [
+          5,
+          15,
+          50
+        ],
+        "order": "down"
+      },
+      {
+        "type": "ema_stack",
+        "timeframe": "6h",
+        "periods": [
+          5,
+          15,
+          50
+        ],
+        "order": "down"
+      },
+      {
+        "type": "ema_stack",
+        "timeframe": "15m",
+        "periods": [
+          5,
+          15,
+          50
+        ],
+        "order": "down"
+      },
+      {
+        "type": "macd",
+        "fast": 12,
+        "slow": 26,
+        "signal": 9,
+        "state": "bearish"
+      },
+      {
+        "type": "macd",
+        "fast": 24,
+        "slow": 52,
+        "signal": 18,
+        "state": "bearish"
+      },
+      {
+        "type": "slope",
+        "bars": 10,
+        "max_degrees": -15
+      },
+      {
+        "type": "adx",
+        "length": 14,
+        "min": 20,
+        "rising": true,
+        "di": "down"
+      },
+      {
+        "type": "atr",
+        "length": 14,
+        "rising": true
+      }
     ]
   }
 }

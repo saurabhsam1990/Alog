@@ -192,7 +192,7 @@ def macd(close, fast=12, slow=26, signal=9):
 
 
 # ------------------------------------------------------------- strategies
-RULE_TYPES = ("candle_color", "ema", "sma", "ema_cross", "ema_stack", "supertrend",
+RULE_TYPES = ("candle_color", "ema", "sma", "ema_cross", "ema_stack", "supertrend", "st_line",
               "rsi", "macd", "adx", "atr", "slope", "volume")
 _CANDLES = {"heikin_ashi": "heikin_ashi", "heikin ashi": "heikin_ashi", "ha": "heikin_ashi",
             "normal": "normal", "regular": "normal", "candle": "normal", "candlestick": "normal"}
@@ -252,6 +252,8 @@ def validate_strategy(s):
                 errs.append(p + "'periods' must be a list of 2+ numbers, shortest first")
             if r.get("order", "down") not in ("down", "up"):
                 errs.append(p + "order must be down or up")
+        if t == "st_line" and r.get("line", "red") not in ("red", "green"):
+            errs.append(p + "line must be red or green")
         if t == "rsi" and not (_isnum(r.get("min")) or _isnum(r.get("max"))):
             errs.append(p + "needs 'min' and/or 'max'")
         if t == "adx" and not (_isnum(r.get("min")) or r.get("rising") is True or r.get("di") in ("up", "down")):
@@ -313,6 +315,8 @@ def _label(rule, strategy):
         lab = "EMA " + ("<" if rule.get("order", "down") == "down" else ">").join(str(int(x)) for x in per)
     elif t == "supertrend":
         lab = f"{src} ST({rule.get('atr', 10)},{rule.get('multiplier', 3)}) {rule.get('trend', 'up')}"
+    elif t == "st_line":
+        lab = f"{src} close {'>' if above else '<'} ST {rule.get('line', 'red')} line"
     elif t == "rsi":
         lo, hi, n = rule.get("min"), rule.get("max"), rule.get("length", 14)
         rng = f"{lo}-{hi}" if lo is not None and hi is not None else (f"≥{lo}" if lo is not None else f"≤{hi}")
@@ -384,6 +388,16 @@ def _check(rule, sets, default_candle):
     if t == "supertrend":
         line, up = supertrend(d, int(rule.get("atr", 10)), float(rule.get("multiplier", 3)))
         return bool(up.iloc[-1]) == (rule.get("trend", "up") == "up"), f"ST {line.iloc[-1]:.2f} {'up' if up.iloc[-1] else 'down'}"
+    if t == "st_line":
+        # Compares price with the last plotted value of the Supertrend's red (downtrend) or
+        # green (uptrend) line, like TradingView's Color 1 / Color 0.
+        line, up = supertrend(d, int(rule.get("atr", 10)), float(rule.get("multiplier", 3)))
+        colour = rule.get("line", "red")
+        seen = (line.where(~up) if colour == "red" else line.where(up)).dropna()
+        if seen.empty:
+            return True, f"no {colour} line yet"
+        v = seen.iloc[-1]
+        return bool(c.iloc[-1] > v if above else c.iloc[-1] < v), f"{c.iloc[-1]:.2f} vs {colour} {v:.2f}"
     if t == "rsi":
         v = rsi(c, int(rule.get("length", 14))).iloc[-1]
         if pd.isna(v):
