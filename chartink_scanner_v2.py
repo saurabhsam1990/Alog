@@ -284,6 +284,142 @@ def show_table(df, strategy):
                  column_config={"Note": st.column_config.TextColumn("Note", width="large")})
 
 
+# ============================ WATCHLIST (unique stocks) ============================
+WATCH_FILE = FOLDER / "watchlist.json"
+
+
+def load_watchlist():
+    try:
+        data = json.loads(WATCH_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_watchlist():
+    try:
+        WATCH_FILE.write_text(json.dumps(ss.watchlist, indent=2), encoding="utf-8")
+    except Exception:
+        pass                                    # read-only folder: the list still works for this session
+
+
+def update_watchlist(chk_df, strategy_name):
+    """Adds every stock that passes the strategy. A symbol is only ever stored once."""
+    stamp = f"{now_ist():%d-%b %H:%M}"
+    for _, r in chk_df[chk_df["Signal"] == "BUY"].iterrows():
+        sym, old = r["Stock"], ss.watchlist.get(r["Stock"])
+        if old is None:
+            ss.watchlist[sym] = {"first_seen": stamp, "last_seen": stamp,
+                                 "price": r["Price"], "strategy": strategy_name}
+        else:
+            old.update(last_seen=stamp, price=r["Price"])
+    save_watchlist()
+
+
+# ============================ SCAN HISTORY (every Chartink stock, per day) ============================
+HIST_FILE = FOLDER / "history.json"
+
+
+def load_history():
+    try:
+        data = json.loads(HIST_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_history():
+    try:
+        HIST_FILE.write_text(json.dumps(ss.history), encoding="utf-8")
+    except Exception:
+        pass                                    # read-only folder: history still works for this session
+
+
+def _f(x):
+    try:
+        return float(x)
+    except Exception:
+        return None
+
+
+def record_scan(scan_name, df):
+    """Stores every stock Chartink returned, once per day per scan (repeat refreshes only update it)."""
+    if df is None or df.empty or "nsecode" not in df.columns:
+        return
+    n = now_ist()
+    t = f"{n:%H:%M:%S}"
+    day = ss.history.setdefault(f"{n:%Y-%m-%d}", {}).setdefault(scan_name, {})
+    for _, r in df.iterrows():
+        sym = str(r["nsecode"]).strip()
+        if not sym:
+            continue
+        price, chg, vol = _f(r.get("close")), _f(r.get("per_chg")), _f(r.get("volume"))
+        e = day.get(sym)
+        if e is None:
+            day[sym] = {"name": str(r.get("name", "")), "first_seen": t, "last_seen": t, "times": 1,
+                        "first_price": price, "last_price": price, "last_chg": chg, "volume": vol,
+                        "passed_by": []}
+        else:
+            e.update(last_seen=t, last_price=price, last_chg=chg, volume=vol)
+            e["times"] = e.get("times", 0) + 1
+    save_history()
+
+
+def mark_passed(scan_name, symbols, strategy_name):
+    """Remembers which of today's stocks also passed a strategy (at any refresh)."""
+    day = ss.history.get(f"{now_ist():%Y-%m-%d}", {}).get(scan_name, {})
+    changed = False
+    for sym in symbols:
+        e = day.get(sym)
+        if e is not None and strategy_name not in e.setdefault("passed_by", []):
+            e["passed_by"].append(strategy_name)
+            changed = True
+    if changed:
+        save_history()
+
+
+def merge_history(incoming):
+    """Restore/merge a backup into the current history (existing entries are kept, counts take the larger)."""
+    for d, scans in incoming.items():
+        for sc, syms in scans.items():
+            cur_day = ss.history.setdefault(d, {}).setdefault(sc, {})
+            for sym, e in syms.items():
+                cur = cur_day.get(sym)
+                if cur is None:
+                    cur_day[sym] = e
+                else:
+                    cur["first_seen"] = min(cur["first_seen"], e.get("first_seen", cur["first_seen"]))
+                    cur["last_seen"] = max(cur["last_seen"], e.get("last_seen", cur["last_seen"]))
+                    cur["times"] = max(cur.get("times", 0), e.get("times", 0))
+                    cur["passed_by"] = sorted(set(cur.get("passed_by", [])) | set(e.get("passed_by", [])))
+    save_history()
+
+
+def history_rows(day_dict, scan_sel):
+    """Unique stocks for one date (one scan, or all scans combined)."""
+    scans = day_dict if scan_sel.startswith("All") else {scan_sel: day_dict.get(scan_sel, {})}
+    merged = {}
+    for sc, syms in scans.items():
+        for sym, e in syms.items():
+            m = merged.get(sym)
+            if m is None:
+                merged[sym] = {**e, "scans": [sc], "passed_by": list(e.get("passed_by", []))}
+                continue
+            m["first_seen"] = min(m["first_seen"], e["first_seen"])
+            if e["last_seen"] > m["last_seen"]:
+                m.update(last_seen=e["last_seen"], last_price=e["last_price"],
+                         last_chg=e.get("last_chg"), volume=e.get("volume"))
+            m["times"] += e.get("times", 0)
+            m["scans"].append(sc)
+            m["passed_by"] = sorted(set(m["passed_by"]) | set(e.get("passed_by", [])))
+    rows = [{"Symbol": sym, "Name": m.get("name", ""), "Scan(s)": ", ".join(m["scans"]),
+             "First seen": m["first_seen"], "Last seen": m["last_seen"], "Times seen": m["times"],
+             "First price": m.get("first_price"), "Last price": m.get("last_price"),
+             "Change %": m.get("last_chg"), "Volume": m.get("volume"),
+             "Passed strategy": ", ".join(m["passed_by"])} for sym, m in merged.items()]
+    return pd.DataFrame(rows).sort_values(["First seen", "Symbol"]).reset_index(drop=True) if rows else pd.DataFrame()
+
+
 # ============================ PAGE + SESSION ============================
 st.set_page_config(page_title="Chartink + Strategy Dashboard", layout="wide")
 ss = st.session_state
@@ -291,8 +427,13 @@ for key, default in [("dhan", None), ("chartink_df", None), ("chartink_time", No
                      ("checks", None), ("checks_time", None), ("checks_strategy", None),
                      ("orders", []), ("extra_scans", {}), ("active_name", None),
                      ("active_clause", None), ("uploaded_sig", None),
-                     ("comm_df", None), ("comm_time", None), ("comm_strategy", None)]:
+                     ("comm_df", None), ("comm_time", None), ("comm_strategy", None),
+                     ("watchlist", None), ("history", None)]:
     ss.setdefault(key, default)
+if ss.watchlist is None:
+    ss.watchlist = load_watchlist()
+if ss.history is None:
+    ss.history = load_history()
 
 # Files are re-read on every run, so edits on GitHub show up automatically
 file_scans, scans_err, scans_file = load_file_scans()
@@ -401,6 +542,9 @@ with tab_stocks:
                  for sym in ss.chartink_df["nsecode"].astype(str)]
         ss.checks = check_instruments(items, strat, "Stock", eq_source, include_live, merge_last, status_ph)
         ss.checks_time, ss.checks_strategy = now_ist(), name
+        mark_passed(ss.active_name, ss.checks.loc[ss.checks["Signal"] == strat.get("direction", "buy").upper(), "Stock"], name)
+        if strat.get("watchlist") and strat.get("direction", "buy") == "buy":
+            update_watchlist(ss.checks, name)
 
     def do_scan(clause_text, name):
         """Scan Chartink AND re-check the strategy (both sections in one go)."""
@@ -412,6 +556,7 @@ with tab_stocks:
                 ss.chartink_df = run_chartink_scan(clause_text.strip())
                 ss.chartink_time = now_ist()
                 ss.active_name, ss.active_clause = name, clause_text
+                record_scan(name, ss.chartink_df)
         except Exception as e:
             st.error(f"Scan failed: {e}")
             return
@@ -506,6 +651,76 @@ with tab_stocks:
                                               "Mode": "DRY RUN" if dry_run else "LIVE",
                                               "Result": "OK" if ok else "FAILED", "Response": msg})
                             (st.success if ok else st.error)(f"{sym}: {msg}")
+
+    wl_on = any(st_.get("watchlist") for st_ in equity_strats.values())
+    if wl_on or ss.watchlist:
+        st.divider()
+        st.subheader("⭐ Watchlist")
+        st.caption("Every stock that passes a strategy marked \"watchlist\": true is added here once. "
+                   "Repeat signals only update the 'Last signal' time. This is the dashboard's own list; "
+                   "Dhan's API has no watchlist access, so copy the symbols into Dhan from here.")
+        if not ss.watchlist:
+            st.info("Empty so far. Stocks are added when they pass the strategy.")
+        else:
+            now_hits = set(ss.checks.loc[ss.checks["Signal"] == "BUY", "Stock"]) if ss.checks is not None else set()
+            wl_df = pd.DataFrame([{"Symbol": k, "Added": v["first_seen"], "Last signal": v["last_seen"],
+                                   "Price": v["price"], "Strategy": v["strategy"],
+                                   "Signalling now": k in now_hits} for k, v in ss.watchlist.items()])
+            st.dataframe(wl_df, use_container_width=True, hide_index=True)
+            st.caption(f"{len(wl_df)} unique stock(s). Copy for Dhan:")
+            st.code(", ".join(ss.watchlist), language="text")
+            w1, w2, w3 = st.columns([2, 1, 1])
+            gone = w1.multiselect("Remove from watchlist", list(ss.watchlist), key="wl_remove")
+            if w1.button("Remove selected", disabled=not gone):
+                for g_ in gone:
+                    ss.watchlist.pop(g_, None)
+                save_watchlist()
+                st.rerun()
+            w2.download_button("⬇️ Download CSV", wl_df.to_csv(index=False), file_name="watchlist.csv", mime="text/csv")
+            if w3.button("🗑️ Clear watchlist"):
+                ss.watchlist = {}
+                save_watchlist()
+                st.rerun()
+
+    st.divider()
+    st.subheader("📅 Scan history (every Chartink stock, unique per day)")
+    st.caption("Every refresh adds its stocks here whether or not they pass a strategy. "
+               "A stock appears once per day; repeat refreshes only update its last-seen time and count.")
+    if not ss.history:
+        st.info("Nothing recorded yet. Run a scan to start the history.")
+    else:
+        dates = sorted(ss.history, reverse=True)
+        if ss.get("hist_date") not in dates or ss.get("hist_date") == ss.get("hist_prev_latest"):
+            ss["hist_date"] = dates[0]          # follow the newest day unless you picked an older one
+        ss["hist_prev_latest"] = dates[0]
+        hc1, hc2 = st.columns(2)
+        day_sel = hc1.selectbox("Date", dates, key="hist_date")
+        scan_opts = ["All scans (unique)"] + list(ss.history[day_sel])
+        if ss.get("hist_scan") not in scan_opts:
+            ss["hist_scan"] = scan_opts[0]
+        scan_sel = hc2.selectbox("Scan", scan_opts, key="hist_scan")
+        hdf = history_rows(ss.history[day_sel], scan_sel)
+        if hdf.empty:
+            st.info("No stocks recorded for this selection.")
+        else:
+            st.caption(f"**{len(hdf)}** unique stock(s) on {day_sel}  |  "
+                       f"{int((hdf['Passed strategy'] != '').sum())} also passed a strategy")
+            st.dataframe(hdf, use_container_width=True, hide_index=True)
+            st.download_button("⬇️ Download this day (CSV)", hdf.to_csv(index=False),
+                               file_name=f"scan_history_{day_sel}.csv", mime="text/csv")
+    with st.expander("💾 Backup / restore history"):
+        st.caption("On Streamlit Cloud the saved file is wiped when the app restarts or redeploys. "
+                   "Download a backup now and then; upload it to restore (it merges, nothing is overwritten).")
+        st.download_button("⬇️ Download history.json", json.dumps(ss.history), file_name="history.json",
+                           mime="application/json", disabled=not ss.history)
+        hup = st.file_uploader("Restore from history.json", type=["json"], key="hist_up")
+        if hup is not None and ss.get("hist_up_sig") != (hup.name, hup.size):
+            try:
+                merge_history(json.loads(hup.getvalue().decode("utf-8")))
+                ss["hist_up_sig"] = (hup.name, hup.size)
+                st.rerun()
+            except Exception as e:
+                st.error(f"Could not read file: {e}")
 
     if ss.orders:
         st.divider()
