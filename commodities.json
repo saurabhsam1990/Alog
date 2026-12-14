@@ -1,0 +1,7 @@
+{
+  "Crude Oil":   { "mcx": "CRUDEOIL",    "yahoo": "CL=F" },
+  "Gold":        { "mcx": "GOLD",        "yahoo": "GC=F" },
+  "Silver":      { "mcx": "SILVER",      "yahoo": "SI=F" },
+  "Natural Gas": { "mcx": "NATURALGAS",  "yahoo": "NG=F" },
+  "Copper":      { "mcx": "COPPER",      "yahoo": "HG=F" }
+}
