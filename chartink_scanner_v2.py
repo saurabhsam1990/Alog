@@ -31,6 +31,7 @@ try:
 except ImportError:
     DhanContext = None
 
+from notifier import SECRET_KEYS, configured_channels, send_all
 from strategy_engine import (TIMEFRAMES, base_minutes, evaluate_strategy, find_data_file,
                              lenient_json_loads, load_strategies, now_ist,
                              required_timeframes, rule_labels, to_timeframe)
@@ -342,6 +343,52 @@ def merge_tracked(incoming):
     save_tracked()
 
 
+# ============================ ALERTS ============================
+ALERT_FILE = FOLDER / "alert_state.json"
+
+
+def alert_config():
+    try:
+        return {k: str(st.secrets[k]) for k in SECRET_KEYS if k in st.secrets}
+    except Exception:
+        return {}
+
+
+def load_alert_state():
+    try:
+        data = json.loads(ALERT_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_alert_state():
+    try:
+        ALERT_FILE.write_text(json.dumps(ss.alert_state), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def process_alerts(df, label_col, strategy_name, action, market):
+    """Sends ONE message per check listing items that have just started signalling.
+    A stock is alerted again only after it went back to WAIT and signals again."""
+    state, fresh = ss.alert_state, []
+    for _, r in df.iterrows():
+        key, cur = f"{market}|{strategy_name}|{r[label_col]}", r["Signal"]
+        if cur == action and state.get(key) != action:
+            fresh.append(f"{r[label_col]} {r['Price']}")
+        if cur in (action, "WAIT"):                       # NO DATA / ERR never reset the state
+            state[key] = cur
+    save_alert_state()
+    if not fresh or not ss.get("alerts_on"):
+        return
+    text = f"{action} signal - {strategy_name}: " + ", ".join(fresh[:12]) + \
+           (f" +{len(fresh) - 12} more" if len(fresh) > 12 else "") + f" ({now_ist():%d-%b %H:%M} IST)"
+    for ch, ok, msg in send_all(alert_config(), text):
+        ss.alert_log.append({"Time": f"{now_ist():%H:%M:%S}", "Channel": ch,
+                             "Result": "OK" if ok else "FAILED", "Info": msg if not ok else text[:80]})
+
+
 # ============================ PAGE + SESSION ============================
 st.set_page_config(page_title="Chartink + Strategy Dashboard", layout="wide")
 ss = st.session_state
@@ -350,10 +397,12 @@ for key, default in [("dhan", None), ("chartink_df", None), ("chartink_time", No
                      ("orders", []), ("extra_scans", {}), ("active_name", None),
                      ("active_clause", None), ("uploaded_sig", None),
                      ("comm_df", None), ("comm_time", None), ("comm_strategy", None),
-                     ("tracked", None), ("last_added", 0)]:
+                     ("tracked", None), ("last_added", 0), ("alert_state", None), ("alert_log", [])]:
     ss.setdefault(key, default)
 if ss.tracked is None:
     ss.tracked = load_tracked()
+if ss.alert_state is None:
+    ss.alert_state = load_alert_state()
 
 # Files are re-read on every run, so edits on GitHub show up automatically
 file_scans, scans_err, scans_file = load_file_scans()
@@ -433,6 +482,21 @@ with st.sidebar:
     if not dry_run:
         st.warning("LIVE MODE: Buy buttons will place real CNC market orders on Dhan.")
 
+    st.header("🔔 Alerts")
+    chans = configured_channels(alert_config())
+    if chans:
+        st.success("Channels: " + ", ".join(chans))
+    else:
+        st.caption("No channel set up. Add Telegram or Twilio keys in Streamlit secrets (see the setup notes).")
+    alerts_on = st.checkbox("Send an alert when a stock / commodity starts signalling", value=False,
+                            disabled=not chans, key="alerts_on")
+    if st.button("Send a test alert", disabled=not chans):
+        for ch, ok, msg in send_all(alert_config(), f"Test alert from your dashboard ({now_ist():%H:%M} IST)"):
+            (st.success if ok else st.error)(f"{ch}: {msg}")
+    if ss.alert_log:
+        with st.expander("Recent alerts"):
+            st.dataframe(pd.DataFrame(ss.alert_log[-10:][::-1]), hide_index=True, use_container_width=True)
+
 st.title("📈 Chartink + Strategy Dashboard")
 tab_stocks, tab_comm = st.tabs(["📈 Stocks (Chartink)", "🛢️ Commodities"])
 
@@ -462,6 +526,7 @@ with tab_stocks:
                   "seg": "NSE_EQ", "instr": "EQUITY", "session": "nse"} for sym in list(ss.tracked)]
         ss.checks = check_instruments(items, strat, "Stock", eq_source, include_live, merge_last, status_ph)
         ss.checks_time, ss.checks_strategy = now_ist(), name
+        process_alerts(ss.checks, "Stock", name, strat.get("direction", "buy").upper(), "stock")
 
     def do_scan(clause_text, name):
         """Scan Chartink, add new stocks to the tracked list, then re-check the strategy for all of them."""
@@ -665,6 +730,7 @@ with tab_comm:
                           "session": "mcx" if comm_source == "dhan" else "global"})
         ss.comm_df = check_instruments(items, strat, "Commodity", comm_source, include_live, False, comm_ph)
         ss.comm_time, ss.comm_strategy = now_ist(), ss.get("strat_comm")
+        process_alerts(ss.comm_df, "Commodity", ss.get("strat_comm"), strat.get("direction", "sell").upper(), "commodity")
 
     if not comm_strats:
         st.info('No commodity strategies found. Add one with "market": "commodity" in strategies.json.')
