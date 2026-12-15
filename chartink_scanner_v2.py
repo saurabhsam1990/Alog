@@ -493,6 +493,11 @@ with st.sidebar:
     if st.button("Send a test alert", disabled=not chans):
         for ch, ok, msg in send_all(alert_config(), f"Test alert from your dashboard ({now_ist():%H:%M} IST)"):
             (st.success if ok else st.error)(f"{ch}: {msg}")
+    if st.button("Reset alert memory", help="Forget which signals were already seen, so stocks that are signalling "
+                                            "right now are alerted again at the next check."):
+        ss.alert_state = {}
+        save_alert_state()
+        st.toast("Alert memory cleared. Click Refresh to re-alert current signals.")
     if ss.alert_log:
         with st.expander("Recent alerts"):
             st.dataframe(pd.DataFrame(ss.alert_log[-10:][::-1]), hide_index=True, use_container_width=True)
