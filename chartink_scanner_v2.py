@@ -31,7 +31,8 @@ try:
 except ImportError:
     DhanContext = None
 
-from notifier import SECRET_KEYS, configured_channels, send_all
+from notifier import SECRET_KEYS, configured_channels, phone_numbers, send_all, telegram_chats
+from strategy_chart import build_chart
 from strategy_engine import (TIMEFRAMES, base_minutes, evaluate_strategy, find_data_file,
                              lenient_json_loads, load_strategies, now_ist,
                              required_timeframes, rule_labels, to_timeframe)
@@ -285,6 +286,33 @@ def show_table(df, strategy):
                  column_config={"Note": st.column_config.TextColumn("Note", width="large")})
 
 
+# ============================ STRATEGY CHART ============================
+def chart_panel(inst, strategy, source, include_live, merge, key):
+    """Candles + the strategy's indicators for one stock/commodity, with a rule-by-rule status table."""
+    tfs = required_timeframes(strategy)
+    c1, c2 = st.columns(2)
+    if ss.get(f"{key}_tf") not in tfs:
+        ss[f"{key}_tf"] = tfs[0]
+    tf = c1.selectbox("Chart timeframe", tfs, key=f"{key}_tf")
+    bars = c2.slider("Candles shown", 40, 300, 120, step=10, key=f"{key}_bars")
+    frames, why = fetch_frames(inst, strategy, source, include_live, merge)
+    if frames is None:
+        st.warning(f"No chart data for {inst['label']}: {why}")
+        return
+    res = evaluate_strategy(frames, strategy)
+    st.plotly_chart(build_chart(frames[tf], strategy, tf, inst["label"], bars), use_container_width=True)
+    others = [t for t in tfs if t != tf]
+    if others:
+        st.caption("Rules on other timeframes (" + ", ".join(others) + ") are not drawn here; "
+                   "pick that timeframe above to see them. They are all counted in the table below.")
+    action = strategy.get("direction", "buy").upper()
+    st.markdown(f"**{inst['label']}: {action if res['signal_ok'] else 'WAIT'}**  -  "
+                f"{res['passed']}/{res['total']} rules met at the last completed candle ({res['last_bar']:%d-%b %H:%M})")
+    st.dataframe(pd.DataFrame([{"Rule": l, "Met": "✅" if ok else "❌", "Details": d}
+                               for l, ok, d in res["results"]]),
+                 use_container_width=True, hide_index=True)
+
+
 # ============================ TRACKED STOCKS (one running list) ============================
 TRACK_FILE = FOLDER / "tracked.json"
 
@@ -485,7 +513,10 @@ with st.sidebar:
     st.header("🔔 Alerts")
     chans = configured_channels(alert_config())
     if chans:
-        st.success("Channels: " + ", ".join(chans))
+        cfg_ = alert_config()
+        st.success("Channels: " + ", ".join(
+            f"Telegram ({len(telegram_chats(cfg_))} chat)" if c == "Telegram" else f"SMS ({len(phone_numbers(cfg_))} number)"
+            for c in chans))
     else:
         st.caption("No channel set up. Add Telegram or Twilio keys in Streamlit secrets (see the setup notes).")
     alerts_on = st.checkbox("Send an alert when a stock / commodity starts signalling", value=False,
@@ -701,6 +732,25 @@ with tab_stocks:
                 except Exception as e:
                     st.error(f"Could not read file: {e}")
 
+    st.divider()
+    st.subheader("3️⃣ Strategy chart")
+    if strat is None or not ss.tracked:
+        st.info("Pick a strategy and track at least one stock to see its chart.")
+    else:
+        names_ = list(ss.tracked)
+        if ss.checks is not None:                       # stocks that are signalling come first
+            sig_ = set(ss.checks.loc[ss.checks["Signal"] == strat.get("direction", "buy").upper(), "Stock"])
+            names_ = sorted(names_, key=lambda x: (x not in sig_, x))
+        sym_ = st.selectbox("Stock", names_, key="chart_stock")
+        ids_ = {}
+        if eq_source == "dhan":
+            try:
+                ids_ = equity_ids()
+            except Exception:
+                pass
+        chart_panel({"label": sym_, "yahoo": f"{sym_}.NS", "dhan_id": ids_.get(sym_), "seg": "NSE_EQ",
+                     "instr": "EQUITY", "session": "nse"}, strat, eq_source, include_live, merge_last, "chart_s")
+
     if ss.orders:
         st.divider()
         st.subheader("🧾 Order log (this session)")
@@ -770,6 +820,21 @@ with tab_comm:
             else:
                 st.success(f"{action} signal: " + ", ".join(hits["Commodity"]))
             st.caption("Signals only. This dashboard does not place commodity futures orders.")
+
+        st.divider()
+        st.subheader("📊 Strategy chart")
+        pick_ = ss.get("comm_pick") or list(commodities)
+        nm_ = st.selectbox("Commodity", pick_, key="chart_comm")
+        c_ = commodities[nm_]
+        f_ = None
+        if comm_source == "dhan" and ss.dhan is not None:
+            try:
+                f_ = mcx_futures().get(str(c_.get("mcx", "")).upper())
+            except Exception:
+                pass
+        chart_panel({"label": nm_, "yahoo": c_.get("yahoo"), "dhan_id": f_["id"] if f_ else None,
+                     "seg": "MCX_COMM", "instr": "FUTCOM", "session": "mcx" if comm_source == "dhan" else "global"},
+                    cs, comm_source, include_live, False, "chart_c")
 
 # ============================ AUTO REFRESH ============================
 waits = []
