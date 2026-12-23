@@ -1,0 +1,5 @@
+{
+  "_note": "Add exchange holidays as YYYY-MM-DD from the official NSE / MCX holiday lists. Weekends are skipped automatically.",
+  "nse": [],
+  "mcx": []
+}

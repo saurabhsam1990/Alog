@@ -16,6 +16,7 @@ SAFETY: "Dry run" is ON by default. Orders are only logged, not sent, until you 
 
 import io
 import json
+import re
 import time
 import datetime as dt
 from pathlib import Path
@@ -31,6 +32,7 @@ try:
 except ImportError:
     DhanContext = None
 
+from storage import make_store
 from notifier import SECRET_KEYS, configured_channels, phone_numbers, send_all, telegram_chats
 from strategy_chart import build_chart
 from strategy_engine import (TIMEFRAMES, base_minutes, evaluate_strategy, find_data_file,
@@ -314,22 +316,21 @@ def chart_panel(inst, strategy, source, include_live, merge, key):
 
 
 # ============================ TRACKED STOCKS (one running list) ============================
-TRACK_FILE = FOLDER / "tracked.json"
 
-
-def load_tracked():
+def _secret(key):
     try:
-        data = json.loads(TRACK_FILE.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
+        return st.secrets[key]
     except Exception:
-        return {}
+        return None
 
 
-def save_tracked():
-    try:
-        TRACK_FILE.write_text(json.dumps(ss.tracked, indent=1), encoding="utf-8")
-    except Exception:
-        pass                                    # read-only folder: the list still works for this session
+@st.cache_resource(show_spinner=False)
+def _make_store(sheet_id, creds_json):
+    return make_store(FOLDER, sheet_id, creds_json)
+
+
+def _set_tracked(data):
+    ss.tracked, ss.tracked_loaded = data, time.time()
 
 
 def _f(x):
@@ -344,35 +345,69 @@ def add_to_tracked(scan_name, df):
     Returns how many NEW stocks were added."""
     if df is None or df.empty or "nsecode" not in df.columns:
         return 0
-    stamp = f"{now_ist():%Y-%m-%d %H:%M}"
-    new = 0
-    for _, r in df.iterrows():
-        sym = str(r["nsecode"]).strip()
-        if not sym:
-            continue
-        e = ss.tracked.get(sym)
-        if e is None:
-            ss.tracked[sym] = {"name": str(r.get("name", "")), "added": stamp, "scans": [scan_name],
-                               "price_added": _f(r.get("close")), "last_in_scan": stamp}
-            new += 1
-        else:
-            e["last_in_scan"] = stamp
-            if scan_name not in e.setdefault("scans", []):
-                e["scans"].append(scan_name)
-    save_tracked()
-    return new
+    stamp, new = f"{now_ist():%Y-%m-%d %H:%M}", [0]
+
+    def edit(t):
+        for _, r in df.iterrows():
+            sym = str(r["nsecode"]).strip()
+            if not sym:
+                continue
+            e = t.get(sym)
+            if e is None:
+                t[sym] = {"name": str(r.get("name", "")), "added": stamp, "scans": [scan_name],
+                          "price_added": _f(r.get("close")), "last_in_scan": stamp}
+                new[0] += 1
+            else:
+                e["last_in_scan"] = stamp
+                if scan_name not in e.setdefault("scans", []):
+                    e["scans"].append(scan_name)
+    _set_tracked(store.update("tracked", edit))
+    return new[0]
+
+
+def add_manual(symbols):
+    """Adds stocks you type in yourself (same list, same checks). Returns (added, already_there)."""
+    stamp, added, had = f"{now_ist():%Y-%m-%d %H:%M}", [], []
+
+    def edit(t):
+        for sym in symbols:
+            if sym in t:
+                had.append(sym)
+            else:
+                t[sym] = {"name": "", "added": stamp, "scans": ["Manual"], "price_added": None, "last_in_scan": ""}
+                added.append(sym)
+    _set_tracked(store.update("tracked", edit))
+    return added, had
+
+
+def remove_tracked(symbols):
+    _set_tracked(store.update("tracked", lambda t: [t.pop(x, None) for x in symbols]))
 
 
 def merge_tracked(incoming):
     """Restore a backup: only stocks that are not tracked yet are added."""
-    for sym, e in incoming.items():
-        if sym not in ss.tracked and isinstance(e, dict):
-            ss.tracked[sym] = e
-    save_tracked()
+    def edit(t):
+        for sym, e in incoming.items():
+            if sym not in t and isinstance(e, dict):
+                t[sym] = e
+    _set_tracked(store.update("tracked", edit))
+
+
+def get_heartbeat():
+    if time.time() - ss.get("hb_loaded", 0) > 10:
+        ss.hb, ss.hb_loaded = store.load("heartbeat"), time.time()
+    return ss.get("hb", {})
+
+
+def worker_alive():
+    try:
+        seen = dt.datetime.strptime(get_heartbeat()["time"], "%Y-%m-%d %H:%M:%S")
+        return (now_ist() - seen).total_seconds() < 15 * 60
+    except Exception:
+        return False
 
 
 # ============================ ALERTS ============================
-ALERT_FILE = FOLDER / "alert_state.json"
 
 
 def alert_config():
@@ -382,32 +417,22 @@ def alert_config():
         return {}
 
 
-def load_alert_state():
-    try:
-        data = json.loads(ALERT_FILE.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
-
-
-def save_alert_state():
-    try:
-        ALERT_FILE.write_text(json.dumps(ss.alert_state), encoding="utf-8")
-    except Exception:
-        pass
-
-
 def process_alerts(df, label_col, strategy_name, action, market):
     """Sends ONE message per check listing items that have just started signalling.
-    A stock is alerted again only after it went back to WAIT and signals again."""
-    state, fresh = ss.alert_state, []
-    for _, r in df.iterrows():
-        key, cur = f"{market}|{strategy_name}|{r[label_col]}", r["Signal"]
-        if cur == action and state.get(key) != action:
-            fresh.append(f"{r[label_col]} {r['Price']}")
-        if cur in (action, "WAIT"):                       # NO DATA / ERR never reset the state
-            state[key] = cur
-    save_alert_state()
+    A stock is alerted again only after it went back to WAIT and signals again.
+    Skipped completely while the background worker is alive (the worker owns the alert memory)."""
+    if worker_alive():
+        return
+    fresh = []
+
+    def edit(state):
+        for _, r in df.iterrows():
+            key, cur = f"{market}|{strategy_name}|{r[label_col]}", r["Signal"]
+            if cur == action and state.get(key) != action:
+                fresh.append(f"{r[label_col]} {r['Price']}")
+            if cur in (action, "WAIT"):                       # NO DATA / ERR never reset the state
+                state[key] = cur
+    store.update("alert_state", edit)
     if not fresh or not ss.get("alerts_on"):
         return
     text = f"{action} signal - {strategy_name}: " + ", ".join(fresh[:12]) + \
@@ -425,12 +450,19 @@ for key, default in [("dhan", None), ("chartink_df", None), ("chartink_time", No
                      ("orders", []), ("extra_scans", {}), ("active_name", None),
                      ("active_clause", None), ("uploaded_sig", None),
                      ("comm_df", None), ("comm_time", None), ("comm_strategy", None),
-                     ("tracked", None), ("last_added", 0), ("alert_state", None), ("alert_log", [])]:
+                     ("tracked", None), ("last_added", 0), ("alert_log", []), ("flash", None)]:
     ss.setdefault(key, default)
-if ss.tracked is None:
-    ss.tracked = load_tracked()
-if ss.alert_state is None:
-    ss.alert_state = load_alert_state()
+
+# Shared storage: a Google Sheet when configured in secrets (survives restarts, shared with the
+# background worker), otherwise plain files next to the app.
+try:
+    _sa = _secret("gcp_service_account")
+    store = _make_store(_secret("GSHEET_ID"), json.dumps(dict(_sa)) if _sa else None)
+except Exception as _e:
+    st.error(f"Google Sheet storage failed ({str(_e)[:200]}). Using local files instead.")
+    store = make_store(FOLDER)
+if ss.tracked is None or time.time() - ss.get("tracked_loaded", 0) > 10:
+    _set_tracked(store.load("tracked"))      # picks up stocks the worker added in the background
 
 # Files are re-read on every run, so edits on GitHub show up automatically
 file_scans, scans_err, scans_file = load_file_scans()
@@ -461,6 +493,16 @@ with st.sidebar:
             ss.comm_df = None
             st.rerun()
     st.caption("Credentials stay in memory for this browser session only.")
+
+    st.header("🛰️ Background worker")
+    _hb = get_heartbeat()
+    if worker_alive():
+        st.success(f"Running. Last seen {_hb['time'][11:16]} IST ({_hb.get('status', '')})")
+        st.caption(_hb.get("summary", ""))
+        st.caption("The worker sends the alerts, so this page's alert switch is paused.")
+    else:
+        st.caption("Not running. Start worker.py on an always-on machine to scan and alert without this page open.")
+    st.caption(f"Data storage: {store.kind}")
 
     st.header("📚 My files")
     if scans_err:
@@ -526,8 +568,7 @@ with st.sidebar:
             (st.success if ok else st.error)(f"{ch}: {msg}")
     if st.button("Reset alert memory", help="Forget which signals were already seen, so stocks that are signalling "
                                             "right now are alerted again at the next check."):
-        ss.alert_state = {}
-        save_alert_state()
+        store.save("alert_state", {})
         st.toast("Alert memory cleared. Click Refresh to re-alert current signals.")
     if ss.alert_log:
         with st.expander("Recent alerts"):
@@ -626,6 +667,9 @@ with tab_stocks:
 
     st.divider()
     st.subheader("2️⃣ Tracked stocks & strategy check")
+    if ss.flash:
+        st.success(ss.flash)
+        ss.flash = None
     st.caption("Every stock Chartink returns is added here once and stays until you remove it. "
                "New stocks from later refreshes and later days are added automatically. "
                "Each refresh re-checks the strategy for all tracked stocks.")
@@ -709,18 +753,18 @@ with tab_stocks:
         x1, x2, x3 = st.columns([3, 1, 1])
         gone = x1.multiselect("Choose stocks to remove from the tracked list", list(ss.tracked), key="trk_remove")
         if x2.button("Remove selected", disabled=not gone):
-            for g_ in gone:
-                ss.tracked.pop(g_, None)
-            save_tracked()
+            remove_tracked(gone)
             st.rerun()
         if x3.button("🗑️ Clear all"):
-            ss.tracked = {}
+            store.save("tracked", {})
+            _set_tracked({})
             ss.checks = None
-            save_tracked()
             st.rerun()
         with st.expander("💾 Backup / restore tracked list"):
-            st.caption("On Streamlit Cloud the saved file is wiped when the app restarts or redeploys. "
-                       "Download a backup now and then; uploading merges it (stocks already tracked are kept).")
+            st.caption("Download a backup now and then; uploading merges it (stocks already tracked are kept). "
+                       + ("Your list lives in a Google Sheet, so a backup is optional."
+                          if store.kind == "Google Sheet"
+                          else "Without a Google Sheet the saved file is wiped when Streamlit Cloud restarts."))
             st.download_button("⬇️ Download tracked.json", json.dumps(ss.tracked, indent=1),
                                file_name="tracked.json", mime="application/json")
             tup = st.file_uploader("Restore from tracked.json", type=["json"], key="trk_up")
@@ -731,6 +775,20 @@ with tab_stocks:
                     st.rerun()
                 except Exception as e:
                     st.error(f"Could not read file: {e}")
+
+    st.markdown("##### Add your own stocks")
+    ad1, ad2 = st.columns([3, 1])
+    typed = ad1.text_input("NSE symbols, separated by commas (they are tracked and checked like the Chartink stocks)",
+                           key="trk_add_text", placeholder="RELIANCE, TCS, SJVN")
+    if ad2.button("Add to tracked", disabled=not typed.strip()):
+        syms_ = list(dict.fromkeys(re.findall(r"[A-Z0-9&\-]+", typed.upper())))
+        if syms_:
+            added_, had_ = add_manual(syms_)
+            ss.flash = (f"Added: {', '.join(added_) or 'none'}" +
+                        (f"  |  already tracked: {', '.join(had_)}" if had_ else ""))
+            if added_ and strat is not None and not (eq_source == "dhan" and ss.dhan is None):
+                run_stock_checks()
+            st.rerun()
 
     st.divider()
     st.subheader("3️⃣ Strategy chart")

@@ -1,0 +1,16 @@
+{
+  "scan_interval_minutes": 10,
+  "grace_minutes": 10,
+  "mcx_close": "23:30",
+  "alerts": true,
+  "stock": {
+    "enabled": true,
+    "scans": [],
+    "strategy": ""
+  },
+  "commodity": {
+    "enabled": true,
+    "strategy": "",
+    "items": []
+  }
+}

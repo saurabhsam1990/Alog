@@ -6,3 +6,4 @@ numpy
 dhanhq
 yfinance
 plotly
+gspread>=6

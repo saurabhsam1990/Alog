@@ -1,0 +1,22 @@
+# Linux (Oracle VM, Raspberry Pi, any always-on Linux box)
+# 1) edit User / paths / secrets below   2) sudo cp worker.service /etc/systemd/system/
+# 3) sudo systemctl daemon-reload && sudo systemctl enable --now worker
+# Logs:  journalctl -u worker -f
+[Unit]
+Description=Chartink strategy worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu/app
+ExecStart=/home/ubuntu/app/venv/bin/python worker.py
+Restart=always
+RestartSec=30
+Environment=TELEGRAM_BOT_TOKEN=123456:ABC
+Environment=TELEGRAM_CHAT_ID=-1001234567890
+Environment=GSHEET_ID=your-sheet-id
+Environment=GCP_SERVICE_ACCOUNT_FILE=/home/ubuntu/app/service_account.json
+
+[Install]
+WantedBy=multi-user.target
