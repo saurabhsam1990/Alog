@@ -61,6 +61,15 @@ if _VADER is not None:
 
 POS_CUT, NEG_CUT = 0.2, -0.2
 
+# sources that are social posts, forums or quote pages, not news
+_BLOCKED_SOURCES = {"facebook", "instagram", "youtube", "x", "twitter", "reddit", "linkedin", "quora", "pinterest",
+                    "tradingview", "stocktwits", "telegram", "tiktok", "whatsapp"}
+
+
+def _ascii_share(text):
+    letters = [ch for ch in text if ch.isalpha()]
+    return sum(ch.isascii() for ch in letters) / len(letters) if letters else 1.0
+
 
 def score_headline(title):
     """-1 (very negative) .. +1 (very positive)."""
@@ -110,8 +119,13 @@ def parse_feed(xml_text, now=None, days=7):
         source = (src_el.text or "").strip() if src_el is not None else ""
         if source and title.endswith(" - " + source):
             title = title[: -len(source) - 3].strip()
+        title = re.sub(r"\s+", " ", title)                                   # no line breaks in a headline
+        if len(title) > 200:
+            title = title[:197] + "..."
         if not title:
             continue
+        if source.lower() in _BLOCKED_SOURCES or re.search(r"\b(NSE|BSE)\s*:\s*[A-Z0-9&-]+", title):
+            continue                                                         # social post / quote page
         try:
             when = parsedate_to_datetime(item.findtext("pubDate") or "")
             when = when.astimezone(dt.timezone.utc).replace(tzinfo=None)
@@ -140,15 +154,20 @@ def fetch_news(symbol, name="", term=None, days=7, limit=12, only_mentions=True)
         toks = _must_tokens(symbol, term)
         items = [i for i in items if any(t in i["title"].lower() for t in toks)]
     for i in items:
-        i["score"] = score_headline(i["title"])
-        i["label"] = label(i["score"])
+        if _ascii_share(i["title"]) < 0.6:           # e.g. Hindi: the scorer only understands English
+            i["score"], i["label"] = None, "Not scored"
+        else:
+            i["score"] = score_headline(i["title"])
+            i["label"] = label(i["score"])
     return items[:limit]
 
 
 def summarize(items):
     """Overall verdict for one stock."""
+    unscored = sum(i["label"] == "Not scored" for i in items)
+    items = [i for i in items if i["score"] is not None]
     if not items:
-        return {"Headlines": 0, "Positive": 0, "Negative": 0, "Neutral": 0, "Score": None, "Verdict": "No news"}
+        return {"Headlines": 0, "Unscored": unscored, "Positive": 0, "Negative": 0, "Neutral": 0, "Score": None, "Verdict": "No news"}
     pos = sum(i["label"] == "Positive" for i in items)
     neg = sum(i["label"] == "Negative" for i in items)
     avg = sum(i["score"] for i in items) / len(items)

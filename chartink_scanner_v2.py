@@ -1010,7 +1010,8 @@ with tab_stocks:
             for sym, items in res_.items():
                 sm_ = news_summary(items) if isinstance(items, list) else {"Verdict": "No news"}
                 top_ = items[0]["title"] if isinstance(items, list) and items else (items if isinstance(items, str) else "")
-                rows_.append({"Stock": sym, "Verdict": f"{icon.get(sm_['Verdict'], '')} {sm_['Verdict']}",
+                rows_.append({"Stock": sym, "Verdict": f"{icon.get(sm_['Verdict'], '')} {sm_['Verdict']}"
+                                                       + (f" (+{sm_['Unscored']} unscored)" if sm_.get("Unscored") else ""),
                               "Score (-100..+100)": sm_.get("Score"), "Headlines": sm_.get("Headlines", 0),
                               "🟢": sm_.get("Positive", 0), "🔴": sm_.get("Negative", 0), "Latest": top_})
             st.caption(f"Fetched {ss.news_time:%H:%M} IST (results are kept for 10 minutes)")
@@ -1023,9 +1024,10 @@ with tab_stocks:
                     if not items:
                         st.write("No recent headlines found. Try 'Search words' with the company's common name.")
                     for it in items:
-                        em_ = {"Positive": "🟢", "Negative": "🔴"}.get(it["label"], "⚪")
+                        em_ = {"Positive": "🟢", "Negative": "🔴", "Not scored": "❔"}.get(it["label"], "⚪")
                         title_ = it["title"].replace("[", "(").replace("]", ")")
-                        st.markdown(f"{em_} {it['score']:+.2f}  [{title_}]({it['link']})  \n"
+                        sc_ = "not scored (not English)" if it["score"] is None else f"{it['score']:+.2f}"
+                        st.markdown(f"{em_} {sc_}  [{title_}]({it['link']})  \n"
                                     f"<small>{it['source']}  |  {it['time']:%d-%b %H:%M} IST</small>", unsafe_allow_html=True)
 
     if ss.orders:
