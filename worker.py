@@ -124,7 +124,7 @@ def yahoo_raw(ticker, base):
         return hit[1]
     import yfinance as yf
     interval = {5: "5m", 15: "15m", 60: "60m", 1440: "1d"}[base]
-    raw = yf.download(ticker, period="1y" if base == 1440 else "60d", interval=interval,
+    raw = yf.download(ticker, period="5y" if base == 1440 else "60d", interval=interval,
                       progress=False, auto_adjust=False)
     if raw is None or raw.empty:
         raise RuntimeError(f"Yahoo returned no data for {ticker}")
@@ -221,22 +221,30 @@ def stock_cycle(store, cfg, scans, strategies):
     strat = strategies.get(name)
     if strat is None:
         return "no stock strategy found"
-    added = 0
+    added, tried, failed = 0, 0, 0
     for scan_name in (sc.get("scans") or list(scans)):
         clause = scans.get(scan_name)
         if not clause:
             log(f"scan '{scan_name}' is not in scans.json")
             continue
+        tried += 1
         try:
             added += add_tracked(store, scan_name, run_chartink_scan(clause))
         except Exception as e:
+            failed += 1
             log(f"Chartink scan '{scan_name}' failed: {e}")
+    HEALTH.report("chartink", tried > 0 and failed == tried, "Chartink scans are failing (site down or blocking this server?)", cfg)
     tracked = store.load("tracked")
     rows = check_many([{"label": s, "ticker": f"{s}.NS"} for s in tracked], strat, "nse", True)
     action = strat.get("direction", "buy").upper()
-    fresh = process_alerts(store, rows, name, action, "stock", cfg)
-    now_sig = sum(r["signal"] == action for r in rows)
     errs = sum(r["signal"] in ("ERR", "NO DATA") for r in rows)
+    HEALTH.report("stock_data", bool(rows) and errs == len(rows), "no price data for any tracked stock (Yahoo problem?)", cfg)
+    if rows and errs < len(rows):
+        fresh = process_alerts(store, rows, name, action, "stock", cfg)
+        save_latest(store, "stock", rows)
+    else:
+        fresh = []
+    now_sig = sum(r["signal"] == action for r in rows)
     return f"stocks: {len(tracked)} tracked (+{added} new), {now_sig} {action}, {len(fresh)} alerted, {errs} no data"
 
 
@@ -250,8 +258,60 @@ def commodity_cycle(store, cfg, strategies):
     wanted = cc.get("items") or list(com)
     rows = check_many([{"label": n, "ticker": com[n]["yahoo"]} for n in wanted if n in com], strat, "global", False)
     action = strat.get("direction", "sell").upper()
-    fresh = process_alerts(store, rows, name, action, "commodity", cfg)
+    bad = bool(rows) and all(r["signal"] in ("ERR", "NO DATA") for r in rows)
+    HEALTH.report("commodity_data", bad, "no price data for any commodity (Yahoo problem?)", cfg)
+    fresh = []
+    if rows and not bad:
+        fresh = process_alerts(store, rows, name, action, "commodity", cfg)
+        save_latest(store, "commodity", rows)
     return f"commodities: {len(rows)} checked, {sum(r['signal'] == action for r in rows)} {action}, {len(fresh)} alerted"
+
+
+def save_latest(store, market, rows):
+    """Newest signal per item, so the dashboard tiles can show them without recomputing."""
+    stamp = f"{now_ist():%H:%M}"
+
+    def edit(d):
+        for k in [k for k in d if k.startswith(market + "|")]:
+            del d[k]
+        for r in rows:
+            d[f"{market}|{r['label']}"] = {"signal": r["signal"], "price": r["price"], "time": stamp}
+    try:
+        store.update("latest", edit)
+    except Exception as e:
+        log(f"could not save latest signals: {e}")
+
+
+class Health:
+    """Sends ONE warning when something keeps failing (3 cycles in a row) and ONE message when it recovers."""
+
+    NAMES = {"chartink": "Chartink scans", "stock_data": "stock price data", "commodity_data": "commodity price data"}
+
+    def __init__(self):
+        self.fails, self.flagged = {}, set()
+
+    def report(self, key, bad, problem, cfg):
+        if not bad:
+            self.fails[key] = 0
+            if key in self.flagged:
+                self.flagged.discard(key)
+                self._send(f"✅ Back to normal: {self.NAMES.get(key, key)}", cfg)
+            return
+        self.fails[key] = self.fails.get(key, 0) + 1
+        if self.fails[key] >= 3 and key not in self.flagged:
+            self.flagged.add(key)
+            self._send(f"⚠️ Worker problem: {problem} (failed {self.fails[key]} checks in a row)", cfg)
+
+    @staticmethod
+    def _send(text, cfg):
+        log(text)
+        if cfg.get("alerts", True):
+            env = {k: os.environ[k] for k in SECRET_KEYS if os.environ.get(k)}
+            for ch, ok, msg in send_all(env, f"{text} ({now_ist():%d-%b %H:%M} IST)"):
+                log(f"health alert via {ch}: {'sent' if ok else 'FAILED - ' + msg}")
+
+
+HEALTH = Health()
 
 
 def heartbeat(store, status, summary):

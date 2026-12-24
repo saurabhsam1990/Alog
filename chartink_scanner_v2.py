@@ -34,10 +34,11 @@ except ImportError:
 
 from storage import make_store
 from notifier import SECRET_KEYS, configured_channels, phone_numbers, send_all, telegram_chats
+from backtest import equity_curve, run_backtest, summarize
 from strategy_chart import build_chart
 from strategy_engine import (TIMEFRAMES, base_minutes, evaluate_strategy, find_data_file,
                              lenient_json_loads, load_strategies, now_ist,
-                             required_timeframes, rule_labels, to_timeframe)
+                             required_timeframes, rule_labels, signal_series, to_timeframe)
 
 FOLDER = Path(__file__).parent
 LOOKBACK_DAYS = 60
@@ -185,7 +186,7 @@ IST_OFFSET = pd.Timedelta(hours=5, minutes=30)
 def _yahoo_raw(ticker, base_min):
     import yfinance as yf
     interval = {5: "5m", 15: "15m", 60: "60m", 1440: "1d"}[base_min]
-    raw = yf.download(ticker, period="1y" if base_min == 1440 else "60d", interval=interval,
+    raw = yf.download(ticker, period="5y" if base_min == 1440 else "60d", interval=interval,
                       progress=False, auto_adjust=False)
     if raw is None or raw.empty:
         raise RuntimeError(f"Yahoo returned no data for {ticker}")
@@ -302,7 +303,15 @@ def chart_panel(inst, strategy, source, include_live, merge, key):
         st.warning(f"No chart data for {inst['label']}: {why}")
         return
     res = evaluate_strategy(frames, strategy)
-    st.plotly_chart(build_chart(frames[tf], strategy, tf, inst["label"], bars), use_container_width=True)
+    base_tf = strategy.get("timeframe", "2h")
+    sig = trades = None
+    if tf == base_tf:                                   # mark where all rules were true in the past
+        try:
+            sig, _ = signal_series(frames, strategy, inst["session"])
+            trades, _ = run_backtest(frames[base_tf], sig, strategy.get("direction", "buy"))
+        except Exception:
+            sig = trades = None
+    st.plotly_chart(build_chart(frames[tf], strategy, tf, inst["label"], bars, sig, trades), use_container_width=True)
     others = [t for t in tfs if t != tf]
     if others:
         st.caption("Rules on other timeframes (" + ", ".join(others) + ") are not drawn here; "
@@ -313,6 +322,89 @@ def chart_panel(inst, strategy, source, include_live, merge, key):
     st.dataframe(pd.DataFrame([{"Rule": l, "Met": "✅" if ok else "❌", "Details": d}
                                for l, ok, d in res["results"]]),
                  use_container_width=True, hide_index=True)
+
+
+# ============================ BACKTEST ============================
+BT_NOTE = ("Replays the strategy on the candles available: a signal is read at a candle's close, the trade starts at the "
+           "next candle's open and ends at the open after any rule stops being true. No brokerage, taxes or slippage. "
+           "Yahoo gives only about 60 days of intraday candles (1 year for daily), so treat results as a rough guide, "
+           "not proof.")
+
+
+def bt_one(inst, strategy, source, include_live, merge):
+    frames, why = fetch_frames(inst, strategy, source, include_live, merge)
+    if frames is None:
+        return None, why
+    base = strategy.get("timeframe", "2h")
+    sig, _ = signal_series(frames, strategy, inst["session"])
+    trades, fwd = run_backtest(frames[base], sig, strategy.get("direction", "buy"))
+    return {"label": inst["label"], "trades": trades, "fwd": fwd, "candles": len(frames[base]),
+            "first": frames[base].index[0], "last": frames[base].index[-1]}, ""
+
+
+def bt_combine(results, label):
+    """Merge several instruments' results into one."""
+    parts = []
+    for r in results:
+        t = r["trades"].copy()
+        t.insert(0, "Instrument", r["label"])
+        parts.append(t)
+    trades = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
+    fwd = []
+    for h in sorted({int(x) for r in results for x in r["fwd"]["Hold (candles)"]}):
+        n = w = a = 0.0
+        for r in results:
+            row = r["fwd"][r["fwd"]["Hold (candles)"] == h]
+            if not row.empty and row["Signals"].iloc[0] > 0:
+                k = row["Signals"].iloc[0]
+                n, a, w = n + k, a + k * row["Avg return %"].iloc[0], w + k * row["Win rate %"].iloc[0]
+        fwd.append({"Hold (candles)": h, "Signals": int(n), "Avg return %": a / n if n else float("nan"),
+                    "Win rate %": w / n if n else float("nan")})
+    per = []
+    for r in results:
+        sm = summarize(r["trades"])
+        per.append({"Instrument": r["label"], "Trades": sm.get("Trades", 0), "Win rate %": sm.get("Win rate %"),
+                    "Avg return %": sm.get("Avg return %"), "Total return %": sm.get("Total return %")})
+    return {"label": label, "trades": trades, "fwd": pd.DataFrame(fwd), "per": pd.DataFrame(per),
+            "candles": sum(r["candles"] for r in results), "first": min(r["first"] for r in results),
+            "last": max(r["last"] for r in results)}
+
+
+def show_backtest(res):
+    if not res:
+        return
+    if res.get("error"):
+        st.warning(res["error"])
+        return
+    trades, sm = res["trades"], summarize(res["trades"])
+    st.markdown(f"**{res['label']}**  -  {res['candles']:,} candles, {res['first']:%d-%b-%Y} to {res['last']:%d-%b-%Y}")
+    if sm["Trades"] == 0:
+        st.info("No completed trades in this history. The strategy's rules were rarely all true together.")
+    else:
+        m = st.columns(5)
+        m[0].metric("Closed trades", sm["Trades"])
+        m[1].metric("Win rate", f"{sm['Win rate %']:.0f}%")
+        m[2].metric("Avg return / trade", f"{sm['Avg return %']:.2f}%")
+        m[3].metric("Total return", f"{sm['Total return %']:.1f}%")
+        m[4].metric("Max drawdown", f"{sm['Max drawdown %']:.1f}%")
+        pf = "no losses" if sm["Profit factor"] == float("inf") else f"{sm['Profit factor']:.2f}"
+        st.caption(f"Best {sm['Best %']:.2f}%  |  worst {sm['Worst %']:.2f}%  |  profit factor {pf}  |  "
+                   f"average {sm['Avg candles held']:.1f} candles per trade")
+        eq = equity_curve(trades)
+        if len(eq) > 1:
+            st.line_chart(eq, height=200)
+    if "per" in res and not res["per"].empty:
+        st.markdown("**By instrument**")
+        st.dataframe(res["per"].round(2), use_container_width=True, hide_index=True)
+    if not res["fwd"].empty:
+        st.markdown("**Return after each new signal, with no exit rule**")
+        st.dataframe(res["fwd"].round(2), use_container_width=True, hide_index=True)
+    if len(trades):
+        st.markdown("**Trades**")
+        show = trades.copy()
+        for col in ("Signal candle", "Entry time", "Exit time"):
+            show[col] = pd.to_datetime(show[col]).dt.strftime("%d-%b %H:%M")
+        st.dataframe(show.round(2), use_container_width=True, hide_index=True)
 
 
 # ============================ TRACKED STOCKS (one running list) ============================
@@ -440,6 +532,37 @@ def process_alerts(df, label_col, strategy_name, action, market):
     for ch, ok, msg in send_all(alert_config(), text):
         ss.alert_log.append({"Time": f"{now_ist():%H:%M:%S}", "Channel": ch,
                              "Result": "OK" if ok else "FAILED", "Info": msg if not ok else text[:80]})
+
+
+def render_strip(strat_stock, strat_comm):
+    """Top-of-page summary tiles. Called at the END of the script so they reflect this run's results."""
+    latest = store.load("latest") if time.time() - ss.get("latest_loaded", 0) > 10 else ss.get("latest", {})
+    if latest is not ss.get("latest"):
+        ss.latest, ss.latest_loaded = latest, time.time()
+    today = f"{now_ist():%Y-%m-%d}"
+    new_today = sum(1 for v in ss.tracked.values() if str(v.get("added", "")).startswith(today))
+    s_act = (strat_stock or {}).get("direction", "buy").upper()
+    c_act = (strat_comm or {}).get("direction", "sell").upper()
+    if ss.checks is not None:
+        sig_s = int((ss.checks["Signal"] == s_act).sum())
+    else:
+        sig_s = sum(1 for k, v in latest.items() if k.startswith("stock|") and v.get("signal") == s_act and k[6:] in ss.tracked)
+    if ss.comm_df is not None:
+        sig_c = int((ss.comm_df["Signal"] == c_act).sum())
+    else:
+        sig_c = sum(1 for k, v in latest.items() if k.startswith("commodity|") and v.get("signal") == c_act)
+    hb = get_heartbeat()
+    alive = worker_alive()
+    with strip_ph.container():
+        m = st.columns(6)
+        m[0].metric("Tracked stocks", len(ss.tracked))
+        m[1].metric(f"Stocks: {s_act}", sig_s)
+        m[2].metric("Added today", new_today)
+        m[3].metric(f"Commodities: {c_act}", sig_c)
+        m[4].metric("Background worker", "Running" if alive else "Stopped",
+                    delta=f"seen {hb['time'][11:16]} IST" if hb.get("time") else None, delta_color="off")
+        last_ = ss.checks_time or (ss.comm_time if ss.comm_df is not None else None)
+        m[5].metric("Last check", f"{last_:%H:%M}" if last_ else "-")
 
 
 # ============================ PAGE + SESSION ============================
@@ -575,6 +698,7 @@ with st.sidebar:
             st.dataframe(pd.DataFrame(ss.alert_log[-10:][::-1]), hide_index=True, use_container_width=True)
 
 st.title("📈 Chartink + Strategy Dashboard")
+strip_ph = st.empty()
 tab_stocks, tab_comm = st.tabs(["📈 Stocks (Chartink)", "🛢️ Commodities"])
 
 # ============================ STOCKS TAB ============================
@@ -809,6 +933,36 @@ with tab_stocks:
         chart_panel({"label": sym_, "yahoo": f"{sym_}.NS", "dhan_id": ids_.get(sym_), "seg": "NSE_EQ",
                      "instr": "EQUITY", "session": "nse"}, strat, eq_source, include_live, merge_last, "chart_s")
 
+    st.divider()
+    st.subheader("4️⃣ Backtest")
+    if strat is None or not ss.tracked:
+        st.info("Pick a strategy and track at least one stock to run a backtest.")
+    else:
+        st.caption(BT_NOTE)
+        sym_b = ss.get("chart_stock") if ss.get("chart_stock") in ss.tracked else next(iter(ss.tracked))
+        ids_b = {}
+        if eq_source == "dhan":
+            try:
+                ids_b = equity_ids()
+            except Exception:
+                pass
+        mk = lambda sym: {"label": sym, "yahoo": f"{sym}.NS", "dhan_id": ids_b.get(sym), "seg": "NSE_EQ",
+                          "instr": "EQUITY", "session": "nse"}
+        b1, b2 = st.columns(2)
+        if b1.button(f"▶ Backtest {sym_b}", key="bt_one_s"):
+            r_, why_ = bt_one(mk(sym_b), strat, eq_source, include_live, merge_last)
+            ss.bt_stock = r_ if r_ else {"error": f"No data for {sym_b}: {why_}"}
+        if b2.button("▶ Backtest ALL tracked stocks", key="bt_all_s"):
+            res_, bar_ = [], st.progress(0.0, text="Backtesting...")
+            for i_, sym in enumerate(list(ss.tracked), 1):
+                r_, _w = bt_one(mk(sym), strat, eq_source, include_live, merge_last)
+                if r_:
+                    res_.append(r_)
+                bar_.progress(i_ / len(ss.tracked), text=f"{sym} ({i_}/{len(ss.tracked)})")
+            bar_.empty()
+            ss.bt_stock = bt_combine(res_, f"All tracked stocks ({len(res_)} with data)") if res_ else {"error": "No data for any stock."}
+        show_backtest(ss.get("bt_stock"))
+
     if ss.orders:
         st.divider()
         st.subheader("🧾 Order log (this session)")
@@ -893,6 +1047,27 @@ with tab_comm:
         chart_panel({"label": nm_, "yahoo": c_.get("yahoo"), "dhan_id": f_["id"] if f_ else None,
                      "seg": "MCX_COMM", "instr": "FUTCOM", "session": "mcx" if comm_source == "dhan" else "global"},
                     cs, comm_source, include_live, False, "chart_c")
+
+        st.divider()
+        st.subheader("🧪 Backtest")
+        st.caption(BT_NOTE + " Commodity candles here come from Yahoo's global futures, not MCX.")
+        mkc = lambda nm: {"label": nm, "yahoo": commodities[nm].get("yahoo"), "dhan_id": None, "seg": "MCX_COMM",
+                          "instr": "FUTCOM", "session": "global"}
+        k1, k2 = st.columns(2)
+        if k1.button(f"▶ Backtest {nm_}", key="bt_one_c"):
+            r_, why_ = bt_one(mkc(nm_), cs, "yahoo", include_live, False)
+            ss.bt_comm = r_ if r_ else {"error": f"No data for {nm_}: {why_}"}
+        if k2.button("▶ Backtest ALL selected commodities", key="bt_all_c"):
+            res_ = []
+            for nm in pick_:
+                r_, _w = bt_one(mkc(nm), cs, "yahoo", include_live, False)
+                if r_:
+                    res_.append(r_)
+            ss.bt_comm = bt_combine(res_, f"All selected commodities ({len(res_)} with data)") if res_ else {"error": "No data."}
+        show_backtest(ss.get("bt_comm"))
+
+# ============================ SUMMARY TILES ============================
+render_strip(equity_strats.get(ss.get("strat_stock")), comm_strats.get(ss.get("strat_comm")))
 
 # ============================ AUTO REFRESH ============================
 waits = []

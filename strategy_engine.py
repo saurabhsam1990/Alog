@@ -473,3 +473,134 @@ def evaluate_strategy(frames, strategy):
     return {"price": float(df.close.iloc[-1]), "last_bar": df.index[-1], "results": results,
             "passed": passed, "total": len(results),
             "signal_ok": bool(results) and passed == len(results)}
+
+
+# ================================================================= history (for backtests)
+def candle_ends(index, session="nse"):
+    """Time at which each candle CLOSES (next candle's start, or the session end for the last one of a day)."""
+    idx = pd.DatetimeIndex(index)
+    if len(idx) and (idx.hour == 0).all() and (idx.minute == 0).all():       # daily candles
+        return idx.normalize() + pd.Timedelta(hours=15, minutes=30)
+    start, length = SESSIONS[session]
+    shifted = idx - pd.Timedelta(minutes=start)
+    day = shifted.normalize()
+    day_end = day + pd.Timedelta(minutes=start + length)
+    nxt = pd.Series(idx, index=range(len(idx))).shift(-1)
+    nxt_day = pd.Series(day, index=range(len(idx))).shift(-1)
+    same = (nxt_day == pd.Series(day, index=range(len(idx)))).values
+    out = [n if s and pd.notna(n) else e for n, s, e in zip(nxt, same, day_end)]
+    return pd.DatetimeIndex(out)
+
+
+def rule_series(rule, sets, default_candle):
+    """True/False for EVERY candle: the same logic as _check(), computed on the whole history at once.
+    All indicators here only look backwards, so the value on candle i equals what the live check
+    would have said using data up to candle i (no look-ahead)."""
+    d = sets[norm_candle(rule.get("source", default_candle))]
+    t, c = rule["type"], d.close
+    above = rule.get("position", "above") == "above"
+    ok = pd.Series(True, index=d.index)
+    if t == "candle_color":
+        res = (d.close > d.open) if rule.get("color", "green") == "green" else (d.close <= d.open)
+    elif t in ("ema", "sma"):
+        ma = (ema if t == "ema" else sma)(c, int(rule["length"]))
+        res = (c > ma) if above else (c < ma)
+    elif t == "ema_cross":
+        f, s_ = ema(c, int(rule["fast"])), ema(c, int(rule["slow"]))
+        res = (f > s_) if above else (f < s_)
+    elif t == "ema_stack":
+        per = [int(x) for x in rule.get("periods", [5, 15, 50])]
+        vals, down = [ema(c, n) for n in per], rule.get("order", "down") == "down"
+        res = ok.copy()
+        for i in range(len(vals) - 1):
+            res = res & ((vals[i] < vals[i + 1]) if down else (vals[i] > vals[i + 1]))
+    elif t == "supertrend":
+        _, up = supertrend(d, int(rule.get("atr", 10)), float(rule.get("multiplier", 3)))
+        res = up if rule.get("trend", "up") == "up" else ~up
+    elif t == "st_line":
+        ln, up = supertrend(d, int(rule.get("atr", 10)), float(rule.get("multiplier", 3)))
+        seen = (ln.where(~up) if rule.get("line", "red") == "red" else ln.where(up)).ffill()
+        res = ((c > seen) if above else (c < seen)).where(seen.notna(), True)
+    elif t == "rsi":
+        v = rsi(c, int(rule.get("length", 14)))
+        res = v.notna()
+        if rule.get("min") is not None:
+            res = res & (v >= rule["min"])
+        if rule.get("max") is not None:
+            res = res & (v <= rule["max"])
+    elif t == "macd":
+        m, sg = macd(c, int(rule.get("fast", 12)), int(rule.get("slow", 26)), int(rule.get("signal", 9)))
+        bull = m > sg
+        res = bull == (rule.get("state", "bullish") == "bullish")
+        if rule.get("cross_within"):
+            diff = m - sg
+            crossed = ((diff.shift() <= 0) & (diff > 0)) if rule.get("state", "bullish") == "bullish" \
+                else ((diff.shift() >= 0) & (diff < 0))
+            res = res & (crossed.astype(float).rolling(int(rule["cross_within"]), min_periods=1).max() > 0)
+        if rule.get("above_zero") is True:
+            res = res & (m > 0)
+    elif t == "adx":
+        a, pdi, mdi = adx(d, int(rule.get("length", 14)))
+        res = a.notna()
+        if rule.get("min") is not None:
+            res = res & (a >= rule["min"])
+        if rule.get("rising"):
+            res = res & (a > a.shift(int(rule.get("rising_bars", 3))))
+        if rule.get("di"):
+            res = res & ((mdi > pdi) if rule["di"] == "down" else (pdi > mdi))
+    elif t == "atr":
+        a = atr(d, int(rule.get("length", 14)))
+        res = a > a.shift(int(rule.get("rising_bars", 3)))
+    elif t == "slope":
+        s = ema(c, int(rule["ema_length"])) if rule.get("ema_length") else c
+        bars = int(rule.get("bars", 10))
+        a = atr(d, 14).replace(0, np.nan)
+        ang = np.degrees(np.arctan((s - s.shift(bars)) / (bars * a)))
+        res = ang.notna()
+        if rule.get("max_degrees") is not None:
+            res = res & (ang <= rule["max_degrees"])
+        if rule.get("min_degrees") is not None:
+            res = res & (ang >= rule["min_degrees"])
+    elif t == "volume":
+        v = d.volume
+        res = ok.copy()
+        if rule.get("min") is not None:
+            res = res & (v >= rule["min"])
+        if rule.get("min_multiple") is not None:
+            avg = v.shift(1).rolling(int(rule.get("avg_length", 20))).mean()
+            res = res & avg.notna() & (v >= rule["min_multiple"] * avg)
+    else:
+        res = ~ok
+    return res.fillna(False).astype(bool)
+
+
+def _align(series, from_index, to_index, session):
+    """Value of a higher-timeframe rule as known at the close of each base candle (no look-ahead)."""
+    left = pd.DataFrame({"end": candle_ends(to_index, session), "_i": range(len(to_index))})
+    right = pd.DataFrame({"end": candle_ends(from_index, session), "v": series.values.astype(float)})
+    m = pd.merge_asof(left.sort_values("end"), right.sort_values("end"), on="end", direction="backward")
+    out = m.sort_values("_i")["v"].fillna(0).values > 0
+    return pd.Series(out, index=to_index)
+
+
+def signal_series(frames, strategy, session="nse"):
+    """(signal, rules table): signal[i] is True when ALL rules were true at the close of base candle i."""
+    base = strategy.get("timeframe", "2h")
+    cd = strategy.get("candle", "heikin_ashi")
+    cache = {}
+
+    def sets_for(tf):
+        if tf not in cache:
+            cache[tf] = {"normal": frames[tf], "heikin_ashi": heikin_ashi(frames[tf])}
+        return cache[tf]
+
+    labels = rule_labels(strategy)
+    enabled = [r for r in strategy["rules"] if r.get("enabled", True) is not False]
+    base_index, cols = frames[base].index, {}
+    for lab, r in zip(labels, enabled):
+        tf = r.get("timeframe", base)
+        s = rule_series(r, sets_for(tf), cd)
+        cols[lab] = s if tf == base else _align(s, frames[tf].index, base_index, session)
+    table = pd.DataFrame(cols, index=base_index)
+    signal = table.all(axis=1) if cols else pd.Series(False, index=base_index)
+    return signal, table

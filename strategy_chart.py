@@ -27,7 +27,7 @@ def _panel_key(r):
     return None
 
 
-def build_chart(df, strategy, tf, title, bars=120):
+def build_chart(df, strategy, tf, title, bars=120, signals=None, trades=None):
     base = strategy.get("timeframe", "2h")
     cd = norm_candle(strategy.get("candle", "heikin_ashi"))
     sets = {"normal": df, "heikin_ashi": heikin_ashi(df)}
@@ -53,6 +53,27 @@ def build_chart(df, strategy, tf, title, bars=120):
                                  name="Heikin Ashi" if cd == "heikin_ashi" else "Candles",
                                  increasing_line_color=UP, decreasing_line_color=DOWN,
                                  increasing_fillcolor=UP, decreasing_fillcolor=DOWN), row=1, col=1)
+
+    # ---- signal markers (only on the strategy's own timeframe)
+    if signals is not None and tf == base:
+        sg = signals.reindex(df.index).fillna(False).astype(bool)
+        starts = (sg & ~sg.shift(fill_value=False)).iloc[-n:].values
+        buy = strategy.get("direction", "buy") == "buy"
+        pad = (p.high.max() - p.low.min()) * 0.04
+        pts = [(x[i], (p.low.iloc[i] - pad) if buy else (p.high.iloc[i] + pad)) for i in range(n) if starts[i]]
+        if pts:
+            fig.add_trace(go.Scatter(x=[a for a, _ in pts], y=[b for _, b in pts], mode="markers",
+                                     name=f"{'BUY' if buy else 'SELL'} signal",
+                                     marker=dict(symbol="triangle-up" if buy else "triangle-down", size=12,
+                                                 color=UP if buy else DOWN, line=dict(width=1, color="white"))),
+                          row=1, col=1)
+        if trades is not None and len(trades):
+            pos = {lab: i for i, lab in enumerate(x)}
+            ex = [(t.strftime(fmt), px) for t, px, st_ in zip(trades["Exit time"], trades["Exit price"], trades["Status"])
+                  if st_ == "closed" and t.strftime(fmt) in pos]
+            if ex:
+                fig.add_trace(go.Scatter(x=[a for a, _ in ex], y=[b for _, b in ex], mode="markers", name="Trade exit",
+                                         marker=dict(symbol="x", size=9, color="#546e7a")), row=1, col=1)
 
     # ---- overlays on the price panel
     ci = 0
