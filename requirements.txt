@@ -7,3 +7,4 @@ dhanhq
 yfinance
 plotly
 gspread>=6
+vaderSentiment

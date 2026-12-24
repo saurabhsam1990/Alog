@@ -34,6 +34,7 @@ except ImportError:
 
 from storage import make_store
 from notifier import SECRET_KEYS, configured_channels, phone_numbers, send_all, telegram_chats
+from news import fetch_news, summarize as news_summary
 from backtest import equity_curve, run_backtest, summarize
 from strategy_chart import build_chart
 from strategy_engine import (TIMEFRAMES, base_minutes, evaluate_strategy, find_data_file,
@@ -329,6 +330,11 @@ BT_NOTE = ("Replays the strategy on the candles available: a signal is read at a
            "next candle's open and ends at the open after any rule stops being true. No brokerage, taxes or slippage. "
            "Yahoo gives only about 60 days of intraday candles (1 year for daily), so treat results as a rough guide, "
            "not proof.")
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def get_news(symbol, name, term, days, only_mentions):
+    return fetch_news(symbol, name, term or None, days, 12, only_mentions)
 
 
 def bt_one(inst, strategy, source, include_live, merge):
@@ -962,6 +968,65 @@ with tab_stocks:
             bar_.empty()
             ss.bt_stock = bt_combine(res_, f"All tracked stocks ({len(res_)} with data)") if res_ else {"error": "No data for any stock."}
         show_backtest(ss.get("bt_stock"))
+
+    st.divider()
+    st.subheader("5️⃣ News & sentiment")
+    st.caption("Free headlines from Google News, scored positive / negative by a simple word-based scorer. "
+               "It reads headlines only, so it is a rough guide: it can misread sarcasm or mixed news. "
+               "Read the headlines before you act on them.")
+    if not ss.tracked:
+        st.info("Track at least one stock to see its news.")
+    else:
+        sig_now = []
+        if ss.checks is not None and strat is not None:
+            sig_now = list(ss.checks.loc[ss.checks["Signal"] == strat.get("direction", "buy").upper(), "Stock"])
+        n1, n2, n3 = st.columns([2, 1, 1])
+        mode_ = n1.radio("Stocks", ["Signalling now", "Pick myself"], horizontal=True, key="news_mode",
+                         index=0 if sig_now else 1)
+        days_ = n2.slider("Last N days", 1, 30, 7, key="news_days")
+        only_ = n3.checkbox("Only headlines naming the company", value=True, key="news_only")
+        if mode_ == "Signalling now":
+            picked = sig_now[:15]
+            st.caption("Stocks: " + (", ".join(picked) if picked else "none are signalling right now"))
+        else:
+            picked = st.multiselect("Choose stocks", list(ss.tracked), key="news_pick")
+        term_ = ""
+        if len(picked) == 1:
+            term_ = st.text_input("Search words (optional, if the default finds the wrong company)", key="news_term")
+        if st.button("📰 Get news", disabled=not picked):
+            out_, bar_ = {}, st.progress(0.0, text="Fetching news...")
+            for i_, sym in enumerate(picked, 1):
+                try:
+                    out_[sym] = get_news(sym, ss.tracked.get(sym, {}).get("name", ""), term_, days_, only_)
+                except Exception as e:
+                    out_[sym] = f"Could not fetch news: {str(e)[:120]}"
+                bar_.progress(i_ / len(picked), text=f"{sym} ({i_}/{len(picked)})")
+            bar_.empty()
+            ss.news_res, ss.news_time = out_, now_ist()
+        res_ = ss.get("news_res")
+        if res_:
+            icon = {"Positive": "🟢", "Negative": "🔴", "Mixed": "🟡", "Neutral": "⚪", "No news": "⚫"}
+            rows_ = []
+            for sym, items in res_.items():
+                sm_ = news_summary(items) if isinstance(items, list) else {"Verdict": "No news"}
+                top_ = items[0]["title"] if isinstance(items, list) and items else (items if isinstance(items, str) else "")
+                rows_.append({"Stock": sym, "Verdict": f"{icon.get(sm_['Verdict'], '')} {sm_['Verdict']}",
+                              "Score (-100..+100)": sm_.get("Score"), "Headlines": sm_.get("Headlines", 0),
+                              "🟢": sm_.get("Positive", 0), "🔴": sm_.get("Negative", 0), "Latest": top_})
+            st.caption(f"Fetched {ss.news_time:%H:%M} IST (results are kept for 10 minutes)")
+            st.dataframe(pd.DataFrame(rows_), use_container_width=True, hide_index=True)
+            for sym, items in res_.items():
+                if isinstance(items, str):
+                    st.warning(f"{sym}: {items}")
+                    continue
+                with st.expander(f"{sym}: {len(items)} headline(s)"):
+                    if not items:
+                        st.write("No recent headlines found. Try 'Search words' with the company's common name.")
+                    for it in items:
+                        em_ = {"Positive": "🟢", "Negative": "🔴"}.get(it["label"], "⚪")
+                        title_ = it["title"].replace("[", "(").replace("]", ")")
+                        st.markdown(f"{em_} {it['score']:+.2f}  [{title_}]({it['link']})  \n"
+                                    f"<small>{it['source']}  |  {it['time']:%d-%b %H:%M} IST</small>", unsafe_allow_html=True)
 
     if ss.orders:
         st.divider()
